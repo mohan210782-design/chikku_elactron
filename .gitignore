@@ -1,0 +1,19 @@
+# Environment — never commit secrets
+.env
+
+# Dependencies — reinstalled via npm install
+node_modules/
+
+# Build output — generated via npm run build:*
+dist/
+
+# Logs
+*.log
+logs/
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
