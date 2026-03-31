@@ -402,3 +402,5 @@ Output goes to the `dist/` folder.
 | Build macOS app | `npm run build:mac` | — |
 | Build Linux app | `npm run build:linux` | — |
 | Log file location | `~/Library/Logs/Chikku/` | `%APPDATA%\Chikku\logs\` |
+
+tewt
