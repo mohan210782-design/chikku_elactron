@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('chikku', {
     speak:      (text)    => ipcRenderer.invoke('tts:speak', text),
     stop:       ()        => ipcRenderer.invoke('tts:stop'),
     setEnabled: (enabled) => ipcRenderer.invoke('tts:set-enabled', enabled),
+    // volume: 0.0 – 1.0
+    setVolume:  (volume)  => ipcRenderer.invoke('tts:set-volume', volume),
   },
 
   // Speech-to-text

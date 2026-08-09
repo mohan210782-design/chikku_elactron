@@ -8,10 +8,12 @@
 </head>
 <body>
 
-  <!-- ═══════════════════════════════ SPLASH ═══════════════════════════════ -->
+  <!-- ═══════════════════════════════════════════════════════════════════════════════
+       SPLASH PAGE
+       ═══════════════════════════════════════════════════════════════════════════════ -->
   <div id="page-splash" class="page active">
     <div class="center-box">
-      <div class="logo-text">CHIKKU</div>
+      <img src="assets/logo.png" alt="CHIKKU" class="logo-img" />
       <div class="logo-sub">Hotel Saigon Chatbot</div>
       <div class="dots">
         <span></span><span></span><span></span>
@@ -19,11 +21,13 @@
     </div>
   </div>
 
-  <!-- ═══════════════════════════════ LOADING ══════════════════════════════ -->
+  <!-- ═══════════════════════════════════════════════════════════════════════════════
+       LOADING PAGE
+       ═══════════════════════════════════════════════════════════════════════════════ -->
   <div id="page-loading" class="page">
     <div class="center-box">
-      <div class="logo-text">CHIKKU</div>
-      <div class="logo-sub">Hotel Saigon Chatbot</div>
+      <img src="assets/logo.png" alt="CHIKKU" class="logo-img" />
+      <div class="logo-sub">Welcome to Chikku Robotics</div>
       <div class="progress-track">
         <div class="progress-fill"></div>
       </div>
@@ -32,37 +36,266 @@
     </div>
   </div>
 
-  <!-- ═══════════════════════════════ VOICE ════════════════════════════════ -->
+  <!-- ═══════════════════════════════════════════════════════════════════════════════
+       KIOSK VOICE PAGE — Main app
+       ═══════════════════════════════════════════════════════════════════════════════ -->
   <div id="page-voice" class="page">
-    <div class="voice-layout">
 
-      <!-- Header -->
-      <header class="voice-header">
-        <span class="voice-title">Chikku &mdash; Hotel Saigon</span>
-        <button id="btn-new-chat" class="header-btn" title="New conversation">&#8635; New</button>
-        <button id="btn-mute" class="header-btn mute" title="Mute / Unmute voice">&#128266; Voice</button>
-        <button id="btn-exit" class="header-btn exit" title="Exit">&#x2715; Exit</button>
-      </header>
+    <!-- ═══ Glow Ring (z-1) ═══ -->
+    <div id="kiosk-glow-ring" data-state="IDLE" aria-hidden="true"></div>
 
-      <!-- Chat display -->
-      <div id="chat-display" class="chat-display">
-        <div class="welcome-msg">
-          <span class="bot-bubble">👋 Hello! I'm Chikku, your Hotel Saigon assistant.<br>Press the microphone button and speak your question.</span>
+    <!-- ═══ TOP BAR (z-20) ═══ -->
+    <header id="kiosk-status-bar">
+
+      <!-- Left: Brand -->
+      <div class="brand">
+        <img src="assets/logo.png" alt="Chikku Robotics" class="brand-logo" />
+        <div class="brand-text">
+          <span class="brand-name">CHIKKU</span>
+          <span class="brand-sub">ROBOTICS</span>
         </div>
       </div>
 
-      <!-- Voice controls -->
-      <footer class="voice-footer">
-        <div id="live-query" class="live-query hidden"></div>
-        <div class="controls-row">
-          <div id="status-label" class="status-label">Ready — press mic to speak</div>
-          <button id="btn-mic" class="mic-btn" title="Hold to speak">&#127908;</button>
+      <!-- Center: Clock + Weather -->
+      <div class="topbar-center">
+        <div class="topbar-center-inner">
+          <span class="clock" id="clock">--:--</span>
+          <span class="topbar-divider"></span>
+          <div class="weather">
+            <svg class="weather-icon" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="15" cy="14" r="8" fill="#FFC94D"/>
+              <path d="M8 26c-3.3 0-6-2.6-6-6 0-3.1 2.3-5.6 5.3-6 .7-4 4.2-7 8.4-7 4.1 0 7.5 2.8 8.4 6.6 3.8.4 6.9 3.6 6.9 7.4 0 3.9-3.1 7-7 7H8z" fill="#EAF2FA"/>
+            </svg>
+            <div class="weather-text">
+              <span class="weather-temp" id="weather-temp">--°C</span>
+              <span class="weather-desc" id="weather-desc">—</span>
+              <span class="weather-loc" id="weather-loc">—</span>
+            </div>
+          </div>
         </div>
-      </footer>
+      </div>
 
+      <!-- Right: Status + Actions -->
+      <div class="topbar-actions">
+        <div class="status-pill">
+          <span class="wave-icon" aria-hidden="true">
+            <i></i><i></i><i></i><i></i>
+          </span>
+          <span id="status-connection-text">Connecting</span>
+          <span id="status-connection-dot" title="Connecting"></span>
+          <span id="status-network-icon" class="online hidden" aria-hidden="true"></span>
+        </div>
+
+        <div class="action-group">
+          <button id="btn-new-chat" class="action-btn new-chat-btn" title="New Chat" type="button">
+            <svg viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="#c4b5fd" stroke-width="1.4" opacity="0.5"/>
+              <path d="M12 8v8M8 12h8" stroke="#c4b5fd" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <span>New</span>
+          </button>
+
+          <button id="status-volume-icon" class="action-btn" title="Volume" type="button">
+            <svg viewBox="0 0 24 24" fill="none">
+              <polygon points="4,8 8,8 13,4 13,20 8,16 4,16" fill="#e5e7eb" opacity="0.9" class="vol-speaker"/>
+              <path class="vol-wave-1" d="M16 8.5a5.5 5.5 0 0 1 0 7" stroke="#e5e7eb" stroke-width="1.6" stroke-linecap="round"/>
+              <path class="vol-wave-2" d="M19 6a8.5 8.5 0 0 1 0 12" stroke="#e5e7eb" stroke-width="1.6" stroke-linecap="round" opacity="0.5"/>
+            </svg>
+          </button>
+
+          <button id="btn-exit" class="action-btn exit-btn" title="Exit" type="button">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3" stroke="#f87171" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M10 8l4 4-4 4" stroke="#f87171" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M14 12H3" stroke="#f87171" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Volume slider dropdown -->
+      <div id="volume-slider-dropdown">
+        <input id="volume-slider-input" type="range" min="0" max="100" value="80" orient="vertical" />
+      </div>
+    </header>
+
+    <!-- ═══ MAIN GRID ═══ -->
+    <main class="main-grid">
+
+      <!-- ── Avatar Panel (character + videos + idle overlay) ── -->
+      <section class="avatar-panel" id="kiosk-avatar-layer">
+        <!-- Avatar videos — chroma-keyed MP4 composited on canvas for transparency -->
+        <!-- Slot A: hidden video source + visible canvas -->
+        <video id="avatar-video-a" class="avatar-video-src" autoplay loop muted playsinline preload="auto" style="display:none" aria-hidden="true"></video>
+        <canvas id="avatar-canvas-a" class="avatar-canvas is-active" aria-label="Chikku avatar state video"></canvas>
+
+        <!-- Slot B: hidden video source + visible canvas -->
+        <video id="avatar-video-b" class="avatar-video-src" autoplay loop muted playsinline preload="auto" style="display:none" aria-hidden="true"></video>
+        <canvas id="avatar-canvas-b" class="avatar-canvas" aria-hidden="true"></canvas>
+
+        <!-- Fallback when videos fail to load -->
+        <div id="avatar-overlay" class="avatar-overlay hidden">
+          <div class="avatar-circle-fb">
+            <span id="avatar-status">🌙</span>
+          </div>
+        </div>
+
+        <!-- IDLE Overlay (hint card) -->
+        <div id="kiosk-idle-overlay">
+          <div class="idle-prompt">
+            <p class="idle-prompt-text">
+              Press the mic or type<br>
+              to <span class="idle-prompt-highlight">start a conversation</span>
+            </p>
+          </div>
+          <span class="hint-wave" aria-hidden="true">
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+          </span>
+        </div>
+      </section>
+
+      <!-- ── Chat Column ── -->
+      <div class="chat-column">
+        <div id="kiosk-chat-layer">
+          <!-- Decorative stars -->
+          <div class="chat-decoration" aria-hidden="true"></div>
+
+          <!-- Chat header with Chikku avatar -->
+          <div class="chat-header">
+            <div class="chat-avatar">
+              <img src="assets/logo.png" alt="" />
+            </div>
+            <span class="chat-name">Chikku</span>
+            <span class="chat-badge">AI Assistant</span>
+            <svg class="sparkle" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2 L14 9 L21 12 L14 15 L12 22 L10 15 L3 12 L10 9 Z" fill="url(#sparkleGrad)"/>
+              <defs>
+                <linearGradient id="sparkleGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#c4b5fd"/>
+                  <stop offset="100%" stop-color="#7dd3fc"/>
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+
+          <!-- Chat display (scrollable messages) -->
+          <div id="chat-display" class="chat-display"></div>
+
+          <!-- Status & live transcript indicators -->
+          <div id="live-query" class="live-query hidden"></div>
+          <div id="status-label" class="status-label hidden">Ready</div>
+        </div>
+
+        <!-- ── Bottom Bar (action row) ── -->
+        <div id="action-row">
+          <div class="bottombar-wave" aria-hidden="true">
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+          </div>
+
+          <button id="btn-tap-speak" class="mic-control" aria-label="Tap to speak" type="button">
+            <span class="mic-ring"></span>
+            <span class="mic-btn-visual">
+              <svg viewBox="0 0 24 24" fill="none">
+                <rect x="9" y="2" width="6" height="12" rx="3" fill="#fff"/>
+                <path d="M5 11a7 7 0 0 0 14 0" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>
+                <path d="M12 18v3" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>
+                <path d="M8.5 21h7" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+            </span>
+            <span class="mic-label">Tap to Speak</span>
+          </button>
+
+          <button id="btn-keyboard-toggle" class="type-btn" title="Type a message" type="button">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="6" width="19" height="12" rx="3" stroke="#e5e7eb" stroke-width="1.6"/>
+              <circle cx="6.5" cy="10" r="0.9" fill="#e5e7eb"/>
+              <circle cx="10" cy="10" r="0.9" fill="#e5e7eb"/>
+              <circle cx="13.5" cy="10" r="0.9" fill="#e5e7eb"/>
+              <circle cx="17" cy="10" r="0.9" fill="#e5e7eb"/>
+              <circle cx="6.5" cy="14" r="0.9" fill="#e5e7eb"/>
+              <rect x="9.3" y="13.2" width="6.4" height="1.6" rx="0.8" fill="#e5e7eb"/>
+              <circle cx="17" cy="14" r="0.9" fill="#e5e7eb"/>
+            </svg>
+            <span>Type</span>
+          </button>
+
+          <!-- Legacy mic button (hidden, kept for JS compat) -->
+          <button id="btn-mic" class="mic-btn hidden" type="button" title="Start / Stop listening" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" width="26" height="26" aria-hidden="true">
+              <path d="M12 1a4 4 0 0 1 4 4v6a4 4 0 0 1-8 0V5a4 4 0 0 1 4-4z"/>
+              <path d="M19 10a1 1 0 0 0-2 0 5 5 0 0 1-10 0 1 1 0 0 0-2 0 7 7 0 0 0 6 6.92V20H9a1 1 0 0 0 0 2h6a1 1 0 0 0 0-2h-2v-3.08A7 7 0 0 0 19 10z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </main>
+
+    <!-- ═══ BARGE-IN BUTTON (z-30) ═══ -->
+    <div id="kiosk-barge-in">
+      <button id="btn-barge-in" class="barge-in-circle" type="button" title="Stop speaking">
+        <span class="barge-in-icon"></span>
+      </button>
+      <span class="barge-in-hint">Stop</span>
     </div>
+
+    <!-- ═══ TEXT INPUT PANEL (z-40) ═══ -->
+    <div id="kiosk-text-input">
+      <div class="text-input-header">
+        <input
+          id="kiosk-text-input-field"
+          type="text"
+          placeholder="Type your message…"
+          maxlength="500"
+          autocomplete="off"
+        />
+        <button id="btn-text-clear" type="button" title="Clear">✕</button>
+      </div>
+      <div id="text-input-char-count" class="text-input-char-count"></div>
+      <div class="text-input-actions">
+        <button id="btn-text-cancel" type="button">Cancel</button>
+        <button id="btn-text-send" type="button">Send →</button>
+      </div>
+    </div>
+
+    <!-- ═══ ERROR OVERLAY (z-50) ═══ -->
+    <div id="kiosk-error-overlay">
+      <div class="error-overlay-content">
+        <div class="error-overlay-icon">⚠</div>
+        <p class="error-overlay-message">Cannot connect to server</p>
+        <p id="error-overlay-retry" class="error-overlay-retry">Check the saigonbot server</p>
+      </div>
+    </div>
+
+    <!-- ═══ EXIT CONFIRMATION DIALOG (z-60) ═══ -->
+    <div id="kiosk-exit-dialog">
+      <div class="exit-dialog-content">
+        <div class="exit-dialog-icon">🔒</div>
+        <p class="exit-dialog-title">Exit Chikku?</p>
+        <p class="exit-dialog-message">Enter password to exit the kiosk.</p>
+        <input
+          id="exit-password-input"
+          type="password"
+          class="exit-dialog-input"
+          placeholder="Password"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+        />
+        <p id="exit-password-error" class="exit-dialog-error"></p>
+        <div class="exit-dialog-actions">
+          <button id="btn-exit-cancel" type="button">Cancel</button>
+          <button id="btn-exit-confirm" type="button">Exit</button>
+        </div>
+      </div>
+    </div>
+
   </div>
 
+  <!-- Notification ding -->
+  <audio id="wakeword-ding" preload="auto" src="assets/audio/ding.mp3"></audio>
+
+  <script src="config.js"></script>
+  <script src="avatar-manager.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

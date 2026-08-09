@@ -53,6 +53,15 @@ function createWindow() {
     }
   );
 
+  // Mirror renderer console output into the app log (dev only) — the kiosk runs
+  // fullscreen with no devtools, so this is the only way to see UI errors.
+  if (process.env.ELECTRON_DEV === 'true') {
+    mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+      const tag = ['debug', 'info', 'warn', 'error'][level] || 'info';
+      logger.info(`[Renderer:${tag}] ${message} (${sourceId}:${line})`);
+    });
+  }
+
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   mainWindow.once('ready-to-show', () => {
@@ -65,10 +74,13 @@ function createWindow() {
 
 // ─── IPC: TTS ────────────────────────────────────────────────────────────────
 
+// Returns the synthesised clip as base64; the renderer plays it with an
+// HTML5 Audio element (see renderer.js playClip) so playback works the same on
+// macOS, Linux and Windows without bundling afplay/mpg123/aplay.
 ipcMain.handle('tts:speak', async (_event, text) => {
   try {
-    await ttsEngine.speak(text);
-    return { success: true };
+    const clip = await ttsEngine.synthesize(text);
+    return { success: true, clip };
   } catch (err) {
     logger.error('TTS error:', err.message);
     return { success: false, error: err.message };
@@ -82,6 +94,11 @@ ipcMain.handle('tts:stop', () => {
 
 ipcMain.handle('tts:set-enabled', (_event, enabled) => {
   ttsEngine.enabled = enabled;
+  return { success: true };
+});
+
+ipcMain.handle('tts:set-volume', (_event, volume) => {
+  ttsEngine.volume = volume;
   return { success: true };
 });
 

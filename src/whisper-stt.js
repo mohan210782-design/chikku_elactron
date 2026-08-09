@@ -28,16 +28,45 @@ const WHISPER_PROMPT =
   'Idly dosa vada sambar chutney biryani curry naan roti. ' +
   'Spicy mild price recommend starter main course.';
 
+// In a packaged build node_modules lives inside app.asar, where an executable
+// cannot be spawned. electron-builder's asarUnpack mirrors it to
+// app.asar.unpacked — rewrite the path so both dev and packaged runs work.
 const WHISPER_DIR = path.join(
   __dirname, '..', 'node_modules', 'nodejs-whisper', 'cpp', 'whisper.cpp'
-);
-const WHISPER_BIN = path.join(WHISPER_DIR, 'main');
+).replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+
+// whisper.cpp renamed the CLI from `main` to `whisper-cli` and moved it under
+// build/bin; CMake on Windows adds a Release/ level. Probe all known layouts.
+const EXE = process.platform === 'win32' ? '.exe' : '';
+const BIN_CANDIDATES = [
+  ['whisper-cli'], ['main'],
+  ['build', 'bin', 'whisper-cli'], ['build', 'bin', 'main'],
+  ['build', 'bin', 'Release', 'whisper-cli'], ['build', 'bin', 'Release', 'main'],
+];
+
+function findWhisperBin() {
+  for (const parts of BIN_CANDIDATES) {
+    const p = path.join(WHISPER_DIR, ...parts.slice(0, -1), `${parts.at(-1)}${EXE}`);
+    if (fs.existsSync(p)) return p;
+  }
+  // Nothing found — return the conventional path so the error names it.
+  return path.join(WHISPER_DIR, `whisper-cli${EXE}`);
+}
+
+const WHISPER_BIN = findWhisperBin();
 
 class WhisperSTT {
   constructor() {
     this.modelName = MODEL_NAME;
     this.ready = false;
     logger.info(`WhisperSTT: model=${this.modelName}`);
+    logger.info(`WhisperSTT: binary=${WHISPER_BIN}`);
+    if (!fs.existsSync(WHISPER_BIN)) {
+      logger.error(
+        `WhisperSTT: binary missing at ${WHISPER_BIN} — run "npm install" on this ` +
+        'machine so whisper.cpp compiles for the current platform.'
+      );
+    }
   }
 
   /**

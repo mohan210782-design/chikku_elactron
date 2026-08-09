@@ -11,8 +11,10 @@
 const { execSync } = require('child_process');
 
 function checkDep(cmd, installHint) {
+  // Windows has no `which`; `where` is the equivalent lookup.
+  const probe = process.platform === 'win32' ? 'where' : 'which';
   try {
-    execSync(`which ${cmd}`, { stdio: 'ignore' });
+    execSync(`${probe} ${cmd}`, { stdio: 'ignore' });
   } catch {
     console.error(`\n❌ Missing dependency: '${cmd}' not found.`);
     console.error(`   ${installHint}`);
@@ -22,13 +24,32 @@ function checkDep(cmd, installHint) {
 }
 
 const platform = process.platform;
-const cmakeHint = platform === 'darwin'
-  ? 'Install with: brew install cmake'
-  : 'Install with: sudo apt install cmake build-essential';
+const HINTS = {
+  darwin: {
+    cmake: 'Install with: brew install cmake',
+    make:  'Install Xcode Command Line Tools: xcode-select --install',
+  },
+  win32: {
+    cmake: 'Install with: winget install Kitware.CMake',
+    make:  'Install with: winget install Microsoft.VisualStudio.2022.BuildTools ' +
+           '(select "Desktop development with C++")',
+  },
+  linux: {
+    cmake: 'Install with: sudo apt install cmake build-essential',
+    make:  'Install with: sudo apt install build-essential',
+  },
+};
+const hint = HINTS[platform] || HINTS.linux;
 
-checkDep('cmake', cmakeHint);
-checkDep('make',  platform === 'darwin' ? 'Install Xcode Command Line Tools: xcode-select --install' : 'Install with: sudo apt install build-essential');
-console.log('✓ Build tools found (cmake, make)\n');
+checkDep('cmake', hint.cmake);
+// MSVC provides the compiler on Windows; `make` is not part of that toolchain.
+if (platform === 'win32') {
+  checkDep('cl', hint.make);
+  console.log('✓ Build tools found (cmake, MSVC)\n');
+} else {
+  checkDep('make', hint.make);
+  console.log('✓ Build tools found (cmake, make)\n');
+}
 
 const { nodewhisper } = require('nodejs-whisper');
 const fs = require('fs');

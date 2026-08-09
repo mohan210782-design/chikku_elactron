@@ -6,33 +6,55 @@ const fs   = require('fs');
 const os   = require('os');
 const logger = require('./logger');
 
-const PLATFORM = process.platform; // 'darwin' | 'linux'
+const PLATFORM = process.platform; // 'darwin' | 'linux' | 'win32'
 const ARCH     = process.arch;     // 'x64' | 'arm64' | 'arm'
+const IS_WIN   = PLATFORM === 'win32';
+const EXE      = IS_WIN ? '.exe' : '';
 
 // Piper binary + voice model live in tts/ next to package.json
 const TTS_DIR     = path.join(__dirname, '..', 'tts');
-const PIPER_BIN   = path.join(TTS_DIR, 'piper');
+const PIPER_BIN   = path.join(TTS_DIR, `piper${EXE}`);
 const PIPER_MODEL = path.join(TTS_DIR, 'en_US-lessac-high.onnx');
 
 // Edge TTS — Microsoft neural voices (requires internet)
 const EDGE_VOICE = process.env.TTS_VOICE || 'en-IN-NeerjaExpressiveNeural';
 const EDGE_RATE  = process.env.TTS_RATE  || '-5%';
 
+// Python versions to probe when looking for a pip --user install on Windows
+const PY_VERSIONS = ['313', '312', '311', '310', '39'];
+
 // Locate edge-tts binary using filesystem only (Electron has minimal PATH)
 function findEdgeTts() {
-  const candidates = [
-    // saigonbot venv — most likely location
-    path.join(__dirname, '..', '..', 'saigonbot', '.venv', 'bin', 'edge-tts'),
-    // pip --user installs
-    path.join(os.homedir(), '.local', 'bin', 'edge-tts'),
-    path.join(os.homedir(), 'Library', 'Python', '3.11', 'bin', 'edge-tts'),
-    path.join(os.homedir(), 'Library', 'Python', '3.12', 'bin', 'edge-tts'),
-    path.join(os.homedir(), 'Library', 'Python', '3.10', 'bin', 'edge-tts'),
-    // system-wide installs
-    '/usr/local/bin/edge-tts',
-    '/opt/homebrew/bin/edge-tts',
-    '/usr/bin/edge-tts',
-  ];
+  const candidates = [];
+
+  if (IS_WIN) {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const appData      = process.env.APPDATA      || path.join(os.homedir(), 'AppData', 'Roaming');
+
+    // saigonbot venv — Windows venvs use Scripts\ rather than bin/
+    candidates.push(path.join(__dirname, '..', '..', 'saigonbot', '.venv', 'Scripts', 'edge-tts.exe'));
+    // Bundled venv shipped alongside the app
+    candidates.push(path.join(__dirname, '..', 'python', 'Scripts', 'edge-tts.exe'));
+
+    for (const v of PY_VERSIONS) {
+      candidates.push(path.join(localAppData, 'Programs', 'Python', `Python${v}`, 'Scripts', 'edge-tts.exe'));
+      candidates.push(path.join(appData, 'Python', `Python${v}`, 'Scripts', 'edge-tts.exe'));
+    }
+  } else {
+    candidates.push(
+      // saigonbot venv — most likely location
+      path.join(__dirname, '..', '..', 'saigonbot', '.venv', 'bin', 'edge-tts'),
+      // pip --user installs
+      path.join(os.homedir(), '.local', 'bin', 'edge-tts'),
+      path.join(os.homedir(), 'Library', 'Python', '3.11', 'bin', 'edge-tts'),
+      path.join(os.homedir(), 'Library', 'Python', '3.12', 'bin', 'edge-tts'),
+      path.join(os.homedir(), 'Library', 'Python', '3.10', 'bin', 'edge-tts'),
+      // system-wide installs
+      '/usr/local/bin/edge-tts',
+      '/opt/homebrew/bin/edge-tts',
+      '/usr/bin/edge-tts',
+    );
+  }
 
   for (const c of candidates) {
     if (fs.existsSync(c)) {
@@ -44,11 +66,19 @@ function findEdgeTts() {
   return null;
 }
 
+const MIME_BY_EXT = {
+  '.mp3':  'audio/mpeg',
+  '.wav':  'audio/wav',
+  '.aiff': 'audio/aiff',
+};
+
 class TTSEngine {
   constructor() {
     this._proc     = null;
     this._enabled  = true;
+    this._volume   = 1;      // 0.0 – 1.0, kept for API compatibility
     this._edgeBin  = findEdgeTts();
+    this._seq      = 0;      // temp-filename counter, avoids Date.now() collisions
 
     logger.info(`TTSEngine: platform=${PLATFORM} arch=${ARCH}`);
     logger.info(`TTSEngine: edge-tts binary = ${this._edgeBin || 'NOT FOUND — will use system TTS'}`);
@@ -59,7 +89,13 @@ class TTSEngine {
   get enabled()      { return this._enabled; }
   set enabled(value) { this._enabled = value; if (!value) this.stop(); }
 
-  /** Stop any currently playing speech. */
+  get volume()      { return this._volume; }
+  set volume(value) {
+    const v = Number(value);
+    this._volume = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+  }
+
+  /** Stop any in-flight synthesis. Playback itself is stopped by the renderer. */
   stop() {
     if (this._proc) {
       try { this._proc.kill('SIGTERM'); } catch { /* already dead */ }
@@ -68,60 +104,110 @@ class TTSEngine {
   }
 
   /**
-   * Speak text. Returns a Promise that resolves when speech finishes.
-   * Automatically stops any previous speech.
+   * Synthesise speech to an audio clip and return it as bytes.
+   *
+   * Playback deliberately happens in the renderer (HTML5 Audio) rather than by
+   * spawning a player here: afplay/mpg123/aplay do not all exist on every
+   * platform, and Chromium gives us a working volume control for free.
+   *
+   * @param {string} text
+   * @returns {Promise<{mime: string, data: string}|null>} base64 clip, or null
    */
-  async speak(text) {
-    if (!this._enabled || !text?.trim()) return;
+  async synthesize(text) {
+    if (!this._enabled || !text?.trim()) return null;
     this.stop();
 
     const clean = this._cleanText(text);
-    logger.info(`TTS speaking: "${clean.slice(0, 60)}…"`);
+    if (!clean) return null;
+    logger.info(`TTS synthesising: "${clean.slice(0, 60)}…"`);
 
+    let file = null;
     // Edge TTS (NeerjaNeural) — best quality, needs internet
     if (this._edgeBin) {
-      return this._speakEdge(clean).catch((err) => {
+      try {
+        file = await this._synthEdge(clean);
+      } catch (err) {
         logger.warn(`Edge TTS failed (${err.message}), falling back to system TTS`);
-        return this._speakSystem(clean);
-      });
+      }
     }
+    if (!file) {
+      try {
+        file = await this._synthSystem(clean);
+      } catch (err) {
+        logger.error(`System TTS failed: ${err.message}`);
+        return null;
+      }
+    }
+    if (!file || !fs.existsSync(file)) return null;
 
-    return this._speakSystem(clean);
+    try {
+      const data = fs.readFileSync(file).toString('base64');
+      const mime = MIME_BY_EXT[path.extname(file).toLowerCase()] || 'audio/wav';
+      return { mime, data };
+    } finally {
+      try { fs.unlinkSync(file); } catch { /* ignore */ }
+    }
   }
 
-  // ── Edge TTS: Microsoft NeerjaNeural (South Indian lady) ──────────────────
-  _speakEdge(text) {
+  /** Allocate a unique temp path for one utterance. */
+  _tmpFile(ext) {
+    this._seq += 1;
+    return path.join(os.tmpdir(), `chikku_tts_${process.pid}_${this._seq}${ext}`);
+  }
+
+  /** Run a child process, tracking it so stop() can kill it. */
+  _run(bin, args, opts = {}) {
     return new Promise((resolve, reject) => {
-      const tmpMp3 = path.join(os.tmpdir(), `chikku_${Date.now()}.mp3`);
-
-      const args = [
-        '--voice', EDGE_VOICE,
-        `--rate=${EDGE_RATE}`,      // joined so -5% isn't mistaken as a flag
-        '--text',  text,
-        '--write-media', tmpMp3,
-      ];
-
-      logger.info(`_speakEdge: ${this._edgeBin} --voice ${EDGE_VOICE}`);
-
-      execFile(this._edgeBin, args, (err) => {
-        if (err) { try { fs.unlinkSync(tmpMp3); } catch {} return reject(err); }
-
-        // Play the mp3
-        const player = PLATFORM === 'darwin' ? 'afplay' : 'mpg123';
-        this._proc = execFile(player, [tmpMp3], (playErr) => {
-          this._proc = null;
-          try { fs.unlinkSync(tmpMp3); } catch {}
-          if (playErr && !playErr.killed) logger.warn(`Player error: ${playErr.message}`);
-          resolve();
-        });
+      this._proc = execFile(bin, args, opts, (err) => {
+        this._proc = null;
+        if (err && !err.killed) return reject(err);
+        resolve();
       });
     });
   }
 
+  // ── Edge TTS: Microsoft NeerjaNeural (South Indian lady) ──────────────────
+  async _synthEdge(text) {
+    const out = this._tmpFile('.mp3');
+    const args = [
+      '--voice', EDGE_VOICE,
+      `--rate=${EDGE_RATE}`,      // joined so -5% isn't mistaken as a flag
+      '--text',  text,
+      '--write-media', out,
+    ];
+    logger.info(`_synthEdge: ${this._edgeBin} --voice ${EDGE_VOICE}`);
+    await this._run(this._edgeBin, args);
+    return out;
+  }
+
   // ── System TTS fallback ────────────────────────────────────────────────────
-  _speakSystem(text) {
-    if (PLATFORM === 'darwin') return this._speakMac(text);
-    return this._speakLinux(text);
+  _synthSystem(text) {
+    if (IS_WIN)               return this._synthWindows(text);
+    if (PLATFORM === 'darwin') return this._synthMac(text);
+    return this._synthLinux(text);
+  }
+
+  // ── Windows: System.Speech via PowerShell ─────────────────────────────────
+  async _synthWindows(text) {
+    const out = this._tmpFile('.wav');
+    // Base64 the text so quotes/newlines can't break out of the PS expression.
+    const b64 = Buffer.from(text, 'utf8').toString('base64');
+    const script = `
+      Add-Type -AssemblyName System.Speech;
+      $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'));
+      $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;
+      $f = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Gender -eq 'Female' } | Select-Object -First 1;
+      if ($f) { $s.SelectVoice($f.VoiceInfo.Name) }
+      $s.Rate = -1;
+      $s.SetOutputToWaveFile('${out.replace(/'/g, "''")}');
+      $s.Speak($t);
+      $s.Dispose();
+    `.replace(/\s+/g, ' ').trim();
+
+    await this._run('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
+    ]);
+    return out;
   }
 
   // ── macOS: pick best available lady voice ─────────────────────────────────
@@ -146,68 +232,59 @@ class TTSEngine {
     return 'Samantha'; // universal fallback
   }
 
-  // ── macOS: built-in `say` command ─────────────────────────────────────────
-  _speakMac(text) {
-    return new Promise((resolve) => {
-      // Pick the best available lady voice (newer neural voices first)
-      const voice = this._bestMacVoice();
-      logger.info(`TTS voice: ${voice}`);
-      const args = ['-v', voice, '-r', '160', text];
-      this._proc = execFile('say', args, (err) => {
-        this._proc = null;
-        if (err && !err.killed) logger.warn(`TTS say error: ${err.message}`);
-        resolve();
-      });
-    });
+  // ── macOS: built-in `say`, rendered to a WAV instead of the speakers ──────
+  async _synthMac(text) {
+    const out = this._tmpFile('.wav');
+    const voice = this._bestMacVoice();
+    logger.info(`TTS voice: ${voice}`);
+    await this._run('say', [
+      '-v', voice,
+      '-r', '160',
+      '--data-format=LEI16@22050',
+      '-o', out,
+      '--', text,
+    ]);
+    return out;
   }
 
   // ── Linux / Raspberry Pi / Jetson ─────────────────────────────────────────
-  _speakLinux(text) {
+  _synthLinux(text) {
     if (fs.existsSync(PIPER_BIN) && fs.existsSync(PIPER_MODEL)) {
-      return this._speakPiper(text);
+      return this._synthPiper(text);
     }
     logger.warn('Piper not found — falling back to espeak-ng');
-    return this._speakEspeak(text);
+    return this._synthEspeak(text);
   }
 
-  /** Piper TTS → pipe raw PCM → aplay */
-  _speakPiper(text) {
-    return new Promise((resolve) => {
+  /** Piper TTS → WAV file */
+  _synthPiper(text) {
+    const out = this._tmpFile('.wav');
+    return new Promise((resolve, reject) => {
       const piper = spawn(PIPER_BIN, [
         '--model', PIPER_MODEL,
-        '--output_raw',
-      ], { stdio: ['pipe', 'pipe', 'inherit'] });
+        '--output_file', out,
+      ], { stdio: ['pipe', 'ignore', 'inherit'] });
 
-      const aplay = spawn('aplay', [
-        '-r', '22050',
-        '-f', 'S16_LE',
-        '-t', 'raw',
-        '-c', '1',
-        '-',
-      ], { stdio: ['pipe', 'inherit', 'inherit'] });
-
-      piper.stdout.pipe(aplay.stdin);
+      this._proc = piper;
       piper.stdin.write(text, 'utf8');
       piper.stdin.end();
 
-      this._proc = piper;
-
-      aplay.on('close', () => { this._proc = null; resolve(); });
-      piper.on('error', (e) => { logger.error(`Piper error: ${e.message}`); resolve(); });
-      aplay.on('error', (e) => { logger.error(`aplay error: ${e.message}`); resolve(); });
+      piper.on('close', (code) => {
+        this._proc = null;
+        if (code === 0) resolve(out);
+        else reject(new Error(`piper exited ${code}`));
+      });
+      piper.on('error', (e) => { this._proc = null; reject(e); });
     });
   }
 
   /** Fallback: espeak-ng (robotic but always available on Pi) */
-  _speakEspeak(text) {
-    return new Promise((resolve) => {
-      const args = ['-v', 'en-us+f3', '-s', '145', '-p', '55', '--', text];
-      this._proc = execFile('espeak-ng', args, (err) => {
-        this._proc = null;
-        if (err && !err.killed) logger.warn(`espeak-ng error: ${err.message}`);
-        resolve();
-      });
-    });
+  async _synthEspeak(text) {
+    const out = this._tmpFile('.wav');
+    await this._run('espeak-ng', [
+      '-v', 'en-us+f3', '-s', '145', '-p', '55', '-w', out, '--', text,
+    ]);
+    return out;
   }
 
   /** Strip markdown and normalise text for speech. */

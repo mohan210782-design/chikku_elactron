@@ -1,5 +1,12 @@
 'use strict';
 
+// Kiosk renderer — UI mirrors chikku_mobile/www (same markup, CSS and avatar
+// engine). Speech, TTS and API work still go through the Electron main process.
+
+// AVATAR_STATES / AvatarManager come from avatar-manager.js, which shares this
+// global scope (both are classic scripts) — do not redeclare them here.
+const CONFIG = window.CHIKKU_CONFIG || {};
+
 // ─── State ────────────────────────────────────────────────────────────────────
 
 const state = {
@@ -7,7 +14,10 @@ const state = {
   messageCount: 0,
   isRecording: false,
   isProcessing: false,
+  isSpeaking: false,
+  isError: false,
   whisperReady: false,
+  offlineMode: false,
   // audio capture
   audioContext: null,
   mediaStream: null,
@@ -16,6 +26,19 @@ const state = {
   // TTS
   ttsEnabled: true,
 };
+
+const runtime = {
+  volume: 80,
+  volumeCollapseTimer: 0,
+  weatherPollTimer: 0,
+  healthPollTimer: 0,
+  clockTimer: 0,
+  suppressIdleOverlay: false,
+  ttsAudio: null,          // currently playing HTMLAudioElement, if any
+  ttsFinish: null,         // resolver for the in-flight playClip promise
+};
+
+const avatar = { manager: null };
 
 // ─── DOM refs ─────────────────────────────────────────────────────────────────
 
@@ -28,19 +51,64 @@ const pages = {
 const ui = {
   loadingStatus: document.getElementById('loading-status'),
   loadingError:  document.getElementById('loading-error'),
-  chatDisplay:   document.getElementById('chat-display'),
-  statusLabel:   document.getElementById('status-label'),
-  liveQuery:     document.getElementById('live-query'),
-  btnMic:        document.getElementById('btn-mic'),
-  btnExit:       document.getElementById('btn-exit'),
-  btnNewChat:    document.getElementById('btn-new-chat'),
-  btnMute:       document.getElementById('btn-mute'),
+  dingAudio:     document.getElementById('wakeword-ding'),
+  // Avatar layer
+  avatarRenderSpace: document.getElementById('kiosk-avatar-layer'),
+  avatarOverlay:     document.getElementById('avatar-overlay'),
+  avatarStatus:      document.getElementById('avatar-status'),
+  // Kiosk layers
+  glowRing:     document.getElementById('kiosk-glow-ring'),
+  chatLayer:    document.getElementById('kiosk-chat-layer'),
+  idleOverlay:  document.getElementById('kiosk-idle-overlay'),
+  actionRow:    document.getElementById('action-row'),
+  bargeIn:      document.getElementById('kiosk-barge-in'),
+  errorOverlay: document.getElementById('kiosk-error-overlay'),
+  errorRetry:   document.getElementById('error-overlay-retry'),
+  // Status bar
+  clock:          document.getElementById('clock'),
+  networkIcon:    document.getElementById('status-network-icon'),
+  connectionDot:  document.getElementById('status-connection-dot'),
+  connectionText: document.getElementById('status-connection-text'),
+  volumeIcon:     document.getElementById('status-volume-icon'),
+  volumeDropdown: document.getElementById('volume-slider-dropdown'),
+  volumeSlider:   document.getElementById('volume-slider-input'),
+  // Weather
+  weatherTemp: document.getElementById('weather-temp'),
+  weatherDesc: document.getElementById('weather-desc'),
+  weatherLoc:  document.getElementById('weather-loc'),
+  weatherIcon: document.querySelector('.weather-icon'),
+  // Text input panel
+  textPanel:       document.getElementById('kiosk-text-input'),
+  textPanelField:  document.getElementById('kiosk-text-input-field'),
+  textPanelClear:  document.getElementById('btn-text-clear'),
+  textPanelCancel: document.getElementById('btn-text-cancel'),
+  textPanelSend:   document.getElementById('btn-text-send'),
+  textPanelCount:  document.getElementById('text-input-char-count'),
+  // Exit dialog
+  exitDialog:        document.getElementById('kiosk-exit-dialog'),
+  exitPasswordInput: document.getElementById('exit-password-input'),
+  exitPasswordError: document.getElementById('exit-password-error'),
+  btnExitCancel:     document.getElementById('btn-exit-cancel'),
+  btnExitConfirm:    document.getElementById('btn-exit-confirm'),
+  // Chat / controls
+  chatDisplay: document.getElementById('chat-display'),
+  statusLabel: document.getElementById('status-label'),
+  liveQuery:   document.getElementById('live-query'),
+  btnMic:      document.getElementById('btn-mic'),
+  btnNewChat:  document.getElementById('btn-new-chat'),
+  btnExit:     document.getElementById('btn-exit'),
+  btnTapSpeak: document.getElementById('btn-tap-speak'),
+  btnKeyboard: document.getElementById('btn-keyboard-toggle'),
+  btnBargeIn:  document.getElementById('btn-barge-in'),
 };
+
+const WELCOME_TEXT = "Hello! I'm Chikku, your Hotel Saigon assistant. How can I help you today?";
 
 // ─── Page navigation ──────────────────────────────────────────────────────────
 
 function showPage(name) {
   Object.entries(pages).forEach(([k, el]) => {
+    if (!el) return;
     if (k === name) {
       el.style.display = 'flex';
       requestAnimationFrame(() => el.classList.add('active'));
@@ -58,15 +126,184 @@ function log(level, msg) {
   console[level]?.(msg);
 }
 
-// ─── Splash → Loading ─────────────────────────────────────────────────────────
+// ─── Avatar + kiosk overlays ──────────────────────────────────────────────────
 
-const SPLASH_MS = parseInt(window.__SPLASH_DURATION__ || '5000');
+function initAvatarSurface() {
+  if (!ui.avatarRenderSpace || !window.AvatarManager) return;
+  try {
+    avatar.manager = new window.AvatarManager({
+      ...(CONFIG.avatar || {}),
+      overlayElement: ui.avatarOverlay,
+      statusElement: ui.avatarStatus,
+    });
+    avatar.manager.init(ui.avatarRenderSpace);
+  } catch (err) {
+    console.warn('[AVATAR] init skipped:', err.message);
+  }
+}
+
+/** Map app flags → avatar state, then push that state into every overlay. */
+function syncAvatarState() {
+  let appState;
+  if (state.isError) {
+    appState = AVATAR_STATES.ERROR;
+  } else if (state.isSpeaking) {
+    appState = AVATAR_STATES.SPEAKING;
+  } else if (state.isRecording) {
+    appState = AVATAR_STATES.LISTENING;
+  } else if (state.isProcessing) {
+    appState = AVATAR_STATES.THINKING;
+  } else {
+    // During brief transitions all flags are false for one tick; showing IDLE
+    // there makes the hint bubble flash.
+    appState = runtime.suppressIdleOverlay ? AVATAR_STATES.THINKING : AVATAR_STATES.IDLE;
+  }
+
+  avatar.manager?.setState(appState);
+  syncKioskComponents(appState);
+}
+
+function syncKioskComponents(appState) {
+  ui.glowRing?.setAttribute('data-state', appState);
+  ui.bargeIn?.classList.toggle('visible', appState === AVATAR_STATES.SPEAKING);
+  ui.idleOverlay?.classList.toggle('visible', appState === AVATAR_STATES.IDLE);
+  ui.actionRow?.classList.toggle(
+    'hidden-active',
+    appState === AVATAR_STATES.THINKING || appState === AVATAR_STATES.SPEAKING,
+  );
+  ui.errorOverlay?.classList.toggle('visible', appState === AVATAR_STATES.ERROR);
+}
+
+// ─── Connection status pill ───────────────────────────────────────────────────
+
+function updateConnectionStatus(online) {
+  state.offlineMode = !online;
+
+  if (ui.connectionDot) {
+    ui.connectionDot.classList.toggle('disconnected', !online);
+    ui.connectionDot.classList.toggle('connecting', false);
+    ui.connectionDot.title = online ? 'Connected' : 'Disconnected';
+  }
+  if (ui.networkIcon) {
+    ui.networkIcon.classList.toggle('online', online);
+    ui.networkIcon.classList.toggle('offline', !online);
+  }
+  if (ui.connectionText) {
+    ui.connectionText.textContent = online ? 'Connected' : 'Offline';
+    ui.connectionText.classList.toggle('offline-mode', !online);
+  }
+
+  // Server unreachable → ERROR avatar + overlay (unless mid-interaction).
+  const shouldError = !online && !state.isRecording && !state.isProcessing && !state.isSpeaking;
+  if (state.isError !== shouldError) {
+    state.isError = shouldError;
+    syncAvatarState();
+  }
+}
+
+const HEALTH_POLL_MS = 30_000;
+
+function startHealthPoll() {
+  if (runtime.healthPollTimer) clearInterval(runtime.healthPollTimer);
+  runtime.healthPollTimer = setInterval(async () => {
+    const res = await window.chikku.api.healthCheck();
+    updateConnectionStatus(!!res.healthy);
+  }, HEALTH_POLL_MS);
+}
+
+// ─── Clock ────────────────────────────────────────────────────────────────────
+
+function startClock() {
+  const tick = () => {
+    if (!ui.clock) return;
+    const now = new Date();
+    ui.clock.textContent =
+      `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  };
+  tick();
+  runtime.clockTimer = setInterval(tick, 15_000);
+}
+
+// ─── Weather (open-meteo, no API key) ─────────────────────────────────────────
+
+const WEATHER_POLL_MS = 30 * 60 * 1000;
+
+const WMO_DESCRIPTIONS = {
+  0: 'Clear Sky', 1: 'Mainly Clear', 2: 'Partly Cloudy', 3: 'Overcast',
+  45: 'Foggy', 48: 'Rime Fog', 51: 'Light Drizzle', 53: 'Drizzle', 55: 'Heavy Drizzle',
+  61: 'Light Rain', 63: 'Rain', 65: 'Heavy Rain', 71: 'Light Snow', 73: 'Snow',
+  75: 'Heavy Snow', 80: 'Rain Showers', 81: 'Rain Showers', 82: 'Heavy Showers',
+  95: 'Thunderstorm', 96: 'Thunderstorm', 99: 'Thunderstorm',
+};
+
+async function fetchWeather() {
+  try {
+    const lat = CONFIG.weather?.lat ?? 12.9716;
+    const lon = CONFIG.weather?.lon ?? 77.5946;
+
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`
+      + '&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto&forecast_days=0';
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    const current = data.current;
+    if (!current) throw new Error('No current weather data');
+
+    const temp = Math.round(current.temperature_2m);
+    const code = current.weather_code;
+    const city = data.timezone ? data.timezone.replace(/_/g, ' ').split('/').pop() : '';
+
+    if (ui.weatherTemp) ui.weatherTemp.textContent = `${temp}°C`;
+    if (ui.weatherDesc) ui.weatherDesc.textContent = WMO_DESCRIPTIONS[code] || 'Unknown';
+    if (ui.weatherLoc) {
+      const parts = [];
+      if (city) parts.push(city);
+      if (CONFIG.weather?.country) parts.push(CONFIG.weather.country);
+      ui.weatherLoc.textContent = parts.join(', ');
+    }
+    updateWeatherIcon(code);
+  } catch (err) {
+    console.warn('[WEATHER] Fetch failed:', err.message);
+  }
+}
+
+function updateWeatherIcon(code) {
+  if (!ui.weatherIcon) return;
+  const sunEl = ui.weatherIcon.querySelector('circle');
+  const cloudEl = ui.weatherIcon.querySelector('path');
+
+  const hour = new Date().getHours();
+  const isNight = hour < 6 || hour >= 19;
+  const isCloudy = code === 2 || code === 3;
+  const isRain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82);
+  const isStorm = code >= 95;
+
+  if (sunEl) {
+    if (isNight)                          sunEl.setAttribute('fill', '#C4C9D9');
+    else if (isCloudy || isRain || isStorm) sunEl.setAttribute('fill', '#B0B8C8');
+    else                                  sunEl.setAttribute('fill', '#FFC94D');
+  }
+  if (cloudEl) {
+    if (isRain)       cloudEl.setAttribute('fill', '#8899AA');
+    else if (isStorm) cloudEl.setAttribute('fill', '#667788');
+    else              cloudEl.setAttribute('fill', '#EAF2FA');
+  }
+}
+
+function startWeather() {
+  void fetchWeather();
+  runtime.weatherPollTimer = setInterval(() => void fetchWeather(), WEATHER_POLL_MS);
+}
+
+// ─── Splash → Loading ─────────────────────────────────────────────────────────
 
 async function runLoading() {
   showPage('loading');
   setLoadingStatus('Connecting to API…');
 
   const healthRes = await window.chikku.api.healthCheck();
+  updateConnectionStatus(!!healthRes.healthy);
   if (!healthRes.healthy) {
     showLoadingError('API is not available.\nMake sure the saigonbot server is running.');
     return;
@@ -91,7 +328,6 @@ async function runLoading() {
   state.messageCount = sessionRes.session?.message_count || 0;
 
   setLoadingStatus('Loading speech model…');
-  // Whisper warmup runs in main process simultaneously — we wait for the event
   if (!state.whisperReady) {
     await new Promise((resolve) => {
       const timeout = setTimeout(resolve, 30_000); // give up waiting after 30s
@@ -102,9 +338,17 @@ async function runLoading() {
 
   setLoadingStatus('Ready!');
   await delay(400);
+
   showPage('voice');
-  await delay(600); // let page render before speaking
-  speak("Hello! I'm Chikku, your Hotel Saigon assistant. How can I help you today?");
+  initAvatarSurface();
+  syncAvatarState();
+  startHealthPoll();
+
+  appendBotMessage(WELCOME_TEXT);
+  setStatus('idle', 'Tap the mic to speak');
+
+  await delay(600); // let the page render before speaking
+  await speak(WELCOME_TEXT);
 }
 
 function setLoadingStatus(msg) {
@@ -127,7 +371,6 @@ async function startRecording() {
   try {
     state.pcmChunks = [];
 
-    // Let the OS pick the native sample rate (macOS uses 44100 or 48000)
     stopSpeaking(); // stop TTS if Chikku is still talking
     state.mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -153,9 +396,10 @@ async function startRecording() {
     state.scriptProcessor.connect(state.audioContext.destination);
 
     state.isRecording = true;
-    setStatus('recording', '⏺ Recording… press again to stop');
-    ui.btnMic.textContent = '⏹';
-    ui.btnMic.classList.add('recording');
+    syncAvatarState();
+    playDing();
+    setStatus('recording', '⏺ Listening… tap again to send');
+    setMicActive(true);
     log('info', `Recording started — native sample rate: ${state.audioContext.sampleRate}Hz`);
   } catch (err) {
     log('error', `Mic access error: ${err.message}`);
@@ -167,8 +411,9 @@ async function stopRecording() {
   if (!state.isRecording) return;
 
   state.isRecording = false;
-  ui.btnMic.textContent = '🎤';
-  ui.btnMic.classList.remove('recording');
+  runtime.suppressIdleOverlay = true;
+  setMicActive(false);
+  syncAvatarState();
 
   const nativeSampleRate = state.audioContext?.sampleRate || 44100;
 
@@ -181,6 +426,8 @@ async function stopRecording() {
   state.pcmChunks = [];
 
   if (chunks.length === 0) {
+    runtime.suppressIdleOverlay = false;
+    syncAvatarState();
     setStatus('', 'No audio captured — try again');
     return;
   }
@@ -256,7 +503,9 @@ function encodeWAV(samples, sampleRate) {
 
 async function transcribeAndSend(wavUint8) {
   state.isProcessing = true;
-  ui.btnMic.classList.add('disabled');
+  runtime.suppressIdleOverlay = false;
+  syncAvatarState();
+  setMicDisabled(true);
   setStatus('thinking', '🔍 Transcribing speech…');
 
   const sttRes = await window.chikku.stt.transcribe(wavUint8);
@@ -264,14 +513,24 @@ async function transcribeAndSend(wavUint8) {
   if (!sttRes.success || !sttRes.text) {
     setStatus('', sttRes.error || 'Could not understand speech — try again');
     state.isProcessing = false;
-    ui.btnMic.classList.remove('disabled');
+    syncAvatarState();
+    setMicDisabled(false);
     return;
   }
 
-  const query = sttRes.text;
-  showLiveQuery(query);
-  appendUserMessage(query);
+  showLiveQuery(sttRes.text);
+  await handleQuery(sttRes.text, { alreadyProcessing: true });
+}
 
+/** Send a query (spoken or typed) to the backend and render the answer. */
+async function handleQuery(query, { alreadyProcessing = false } = {}) {
+  if (!alreadyProcessing) {
+    state.isProcessing = true;
+    syncAvatarState();
+    setMicDisabled(true);
+  }
+
+  appendUserMessage(query);
   setStatus('thinking', '⏳ Getting response…');
   const thinkingEl = appendThinking();
 
@@ -280,22 +539,26 @@ async function transcribeAndSend(wavUint8) {
   thinkingEl.remove();
   hideLiveQuery();
 
+  let reply = null;
   if (!apiRes.success || !apiRes.result) {
-    const errMsg = '⚠ Sorry, I couldn\'t reach the server. Please try again.';
-    appendBotMessage(errMsg);
-    speak(errMsg);
+    reply = '⚠ Sorry, I couldn\'t reach the server. Please try again.';
+    appendBotMessage(reply, null, { isError: true });
+    updateConnectionStatus(false);
     setStatus('', 'API error — try again');
   } else {
     const { response, items } = apiRes.result;
+    reply = response;
     appendBotMessage(response, items);
-    speak(response);                          // 🔊 speak the response
+    updateConnectionStatus(true);
     state.messageCount++;
     await window.chikku.session.update(state.messageCount);
-    setStatus('success', '✓ Ready — press mic to speak');
   }
 
   state.isProcessing = false;
-  ui.btnMic.classList.remove('disabled');
+  setMicDisabled(false);
+
+  await speak(reply);
+  setStatus('idle', 'Tap the mic to speak');
 }
 
 // ─── Chat UI helpers ──────────────────────────────────────────────────────────
@@ -308,26 +571,31 @@ function appendUserMessage(text) {
   scrollChat();
 }
 
-function appendBotMessage(text, items) {
+function appendBotMessage(text, items, options = {}) {
   const row = document.createElement('div');
   row.className = 'msg-row bot';
 
   let itemsHtml = '';
   if (items && items.length > 0) {
-    const rows = items.map((item) => `
+    const rows = items.map((item) => {
+      const priceText = item.price
+        ? `${item.price.toLocaleString()} ${item.currency || 'VND'}`
+        : '';
+      return `
       <div class="item-row">
         <div>
           <div class="item-name">${escHtml(item.name || '')}</div>
           <div class="item-section">${escHtml(item.section || '')}</div>
           <div class="item-tags">${(item.tags || []).map((t) => `<span class="tag">${escHtml(t)}</span>`).join('')}</div>
         </div>
-        <div class="item-price">${item.price ? `${item.price.toLocaleString()} ${item.currency || 'VND'}` : ''}</div>
-      </div>
-    `).join('');
+        <div class="item-price">${escHtml(priceText)}</div>
+      </div>`;
+    }).join('');
     itemsHtml = `<div class="items-list">${rows}</div>`;
   }
 
-  row.innerHTML = `<div class="bot-bubble">${renderMarkdown(text)}${itemsHtml}</div>`;
+  const bubbleClass = options.isError ? 'bot-bubble error-bubble' : 'bot-bubble';
+  row.innerHTML = `<div class="${bubbleClass}">${renderMarkdown(text)}${itemsHtml}</div>`;
   ui.chatDisplay.appendChild(row);
   scrollChat();
 }
@@ -340,10 +608,9 @@ function appendBotMessage(text, items) {
 function renderMarkdown(text) {
   if (!text) return '';
 
-  // Split into blocks on double newlines (paragraphs / list groups)
   const blocks = text.split(/\n{2,}/);
 
-  const rendered = blocks.map((block) => {
+  return blocks.map((block) => {
     const lines = block.split('\n');
 
     // Bullet list block
@@ -368,28 +635,22 @@ function renderMarkdown(text) {
     if (/^[-*]{3,}$/.test(block.trim())) return '<hr>';
 
     // Regular paragraph — join lines with <br> for single newlines
-    const joined = lines.map((l) => inlineMarkdown(l)).join('<br>');
-    return `<p>${joined}</p>`;
-  });
-
-  return rendered.join('');
+    return `<p>${lines.map((l) => inlineMarkdown(l)).join('<br>')}</p>`;
+  }).join('');
 }
 
 /** Apply inline markdown: **bold**, *italic*, `code` */
 function inlineMarkdown(text) {
   return escHtml(text)
-    // **bold**
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    // *italic*  (single star, not part of bold)
     .replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<em>$1</em>')
-    // `code`
     .replace(/`(.+?)`/g, '<code>$1</code>');
 }
 
 function appendThinking() {
   const row = document.createElement('div');
   row.className = 'msg-row bot';
-  row.innerHTML = `<div class="thinking"><span></span><span></span><span></span></div>`;
+  row.innerHTML = '<div class="thinking"><span></span><span></span><span></span></div>';
   ui.chatDisplay.appendChild(row);
   scrollChat();
   return row;
@@ -411,6 +672,22 @@ function hideLiveQuery() {
 function setStatus(type, msg) {
   ui.statusLabel.textContent = msg;
   ui.statusLabel.className = 'status-label' + (type ? ` ${type}` : '');
+  ui.statusLabel.classList.toggle('hidden', !msg);
+}
+
+function setMicActive(active) {
+  ui.btnTapSpeak?.classList.toggle('recording', active);
+  const label = ui.btnTapSpeak?.querySelector('.mic-label');
+  if (label) label.textContent = active ? 'Tap to Send' : 'Tap to Speak';
+}
+
+function setMicDisabled(disabled) {
+  ui.btnTapSpeak?.classList.toggle('disabled', disabled);
+  if (ui.btnTapSpeak) ui.btnTapSpeak.disabled = disabled;
+}
+
+function playDing() {
+  try { ui.dingAudio.currentTime = 0; void ui.dingAudio.play(); } catch { /* ignore */ }
 }
 
 function escHtml(s) {
@@ -421,25 +698,127 @@ function escHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
-// ─── Button events ────────────────────────────────────────────────────────────
+// ─── Text-to-Speech (synthesised in main, played here) ───────────────────────
 
-ui.btnMic.addEventListener('click', async () => {
-  if (ui.btnMic.classList.contains('disabled')) return;
+/**
+ * Play a base64 clip from the main process and resolve when it finishes.
+ * Playback lives here rather than in main so one code path covers every
+ * platform and the volume slider maps straight onto Audio.volume.
+ */
+function playClip(clip) {
+  return new Promise((resolve) => {
+    stopClip();
+    const audio = new Audio(`data:${clip.mime};base64,${clip.data}`);
+    audio.volume = Math.max(0, Math.min(1, runtime.volume / 100));
+
+    // Resolve exactly once, whether playback ends, fails, or is barged in on.
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (runtime.ttsAudio === audio) { runtime.ttsAudio = null; runtime.ttsFinish = null; }
+      resolve();
+    };
+
+    runtime.ttsAudio  = audio;
+    runtime.ttsFinish = finish;   // lets stopClip() release the awaiting speak()
+
+    // Switch to the speaking avatar only once sound is genuinely coming out.
+    // 'playing' fires when the element actually starts producing audio, unlike
+    // 'play', which fires on the play() call while decoding may still be pending.
+    audio.onplaying = () => {
+      state.isSpeaking = true;
+      runtime.suppressIdleOverlay = false;
+      syncAvatarState();
+    };
+    audio.onended = finish;
+    audio.onerror = () => { log('warn', 'TTS playback failed'); finish(); };
+    audio.play().catch((err) => { log('warn', `TTS play blocked: ${err.message}`); finish(); });
+  });
+}
+
+/** Halt in-progress playback, if any, and release whoever is awaiting it. */
+function stopClip() {
+  const audio  = runtime.ttsAudio;
+  const finish = runtime.ttsFinish;
+  runtime.ttsAudio = null;
+  runtime.ttsFinish = null;
+  if (audio) {
+    try { audio.pause(); audio.src = ''; } catch { /* already torn down */ }
+  }
+  // Must run after the refs are cleared, or finish() would re-null a new clip.
+  if (finish) finish();
+}
+
+/** Speak text and hold the SPEAKING avatar state until playback finishes. */
+async function speak(text) {
+  if (!state.ttsEnabled || !text) return;
+
+  // Synthesis (edge-tts hits the network) runs before a single sample exists.
+  // Hold THINKING for that window — playClip flips to SPEAKING on 'playing', so
+  // the talking avatar and the audio start together instead of it miming first.
+  runtime.suppressIdleOverlay = true;
+  syncAvatarState();
+
+  try {
+    const res = await window.chikku.tts.speak(text);
+    if (res?.success && res.clip) await playClip(res.clip);
+    else if (res?.error) log('warn', `TTS error: ${res.error}`);
+  } catch (err) {
+    log('warn', `TTS error: ${err.message}`);
+  }
+
+  state.isSpeaking = false;
+  runtime.suppressIdleOverlay = false;
+  syncAvatarState();
+}
+
+/** Stop TTS immediately (barge-in, or when the user starts recording). */
+function stopSpeaking() {
+  stopClip();                 // kill playback in this process
+  window.chikku.tts.stop();   // kill any in-flight synthesis in main
+  if (state.isSpeaking) {
+    state.isSpeaking = false;
+    syncAvatarState();
+  }
+}
+
+// ─── Action row (Tap to Speak / Type) ─────────────────────────────────────────
+
+async function toggleRecording() {
+  if (state.isProcessing) return;
   if (state.isRecording) {
     await stopRecording();
   } else {
     await startRecording();
   }
+}
+
+ui.btnTapSpeak?.addEventListener('click', () => {
+  if (ui.btnTapSpeak.classList.contains('disabled')) return;
+  void toggleRecording();
 });
 
-ui.btnExit.addEventListener('click', () => {
-  window.close();
+ui.btnMic?.addEventListener('click', () => { void toggleRecording(); });
+
+ui.btnKeyboard?.addEventListener('click', () => toggleTextPanel());
+
+// ─── Barge-in button (interrupt TTS during SPEAKING) ──────────────────────────
+
+ui.btnBargeIn?.addEventListener('click', () => {
+  stopSpeaking();
+  setStatus('idle', 'Tap the mic to speak');
 });
 
-ui.btnNewChat.addEventListener('click', async () => {
+// ─── New chat ─────────────────────────────────────────────────────────────────
+
+ui.btnNewChat?.addEventListener('click', async () => {
   if (state.isRecording) await stopRecording();
+  stopSpeaking();
+
   state.isProcessing = true;
-  ui.btnMic.classList.add('disabled');
+  syncAvatarState();
+  setMicDisabled(true);
   setStatus('thinking', 'Creating new conversation…');
 
   const convRes = await window.chikku.api.newConversation();
@@ -447,18 +826,260 @@ ui.btnNewChat.addEventListener('click', async () => {
     state.conversationId = convRes.conversationId;
     state.messageCount = 0;
     await window.chikku.session.save(state.conversationId, 0);
-    // Clear chat
-    ui.chatDisplay.innerHTML = `
-      <div class="welcome-msg">
-        <span class="bot-bubble">👋 Hello! I'm Chikku, your Hotel Saigon assistant.<br>Press the microphone button and speak your question.</span>
-      </div>`;
+    ui.chatDisplay.innerHTML = '';
+    appendBotMessage(WELCOME_TEXT);
     setStatus('success', '✓ New conversation started');
   } else {
     setStatus('', 'Could not create new conversation');
   }
 
   state.isProcessing = false;
-  ui.btnMic.classList.remove('disabled');
+  syncAvatarState();
+  setMicDisabled(false);
+});
+
+// ─── Exit (password-gated) ────────────────────────────────────────────────────
+// Tapping Exit opens a centered password dialog (config.exitPassword). Only a
+// correct password quits the app — prevents visitors from closing the kiosk.
+// Empty exitPassword disables the gate.
+
+function getExitPassword() {
+  return (CONFIG.exitPassword ?? '').toString();
+}
+
+function closeExitDialog() {
+  if (!ui.exitDialog) return;
+  ui.exitDialog.classList.remove('visible');
+  if (ui.exitPasswordInput) ui.exitPasswordInput.value = '';
+  if (ui.exitPasswordError) ui.exitPasswordError.textContent = '';
+}
+
+function openExitDialog() {
+  if (!getExitPassword() || !ui.exitDialog) { void performExit(); return; }
+  ui.exitDialog.classList.add('visible');
+  if (ui.exitPasswordError) ui.exitPasswordError.textContent = '';
+  setTimeout(() => { ui.exitPasswordInput?.focus(); }, 50);
+}
+
+async function performExit() {
+  // Release audio resources before terminating so no mic/TTS artifacts survive
+  // the exit transition.
+  if (state.isRecording) { try { await stopRecording(); } catch { /* ignore */ } }
+  stopSpeaking();
+
+  if (runtime.healthPollTimer)  clearInterval(runtime.healthPollTimer);
+  if (runtime.weatherPollTimer) clearInterval(runtime.weatherPollTimer);
+  if (runtime.clockTimer)       clearInterval(runtime.clockTimer);
+  if (runtime.volumeCollapseTimer) clearTimeout(runtime.volumeCollapseTimer);
+
+  try { avatar.manager?.destroy(); } catch (err) { console.warn('[EXIT] avatar:', err.message); }
+  avatar.manager = null;
+
+  window.close();
+}
+
+ui.btnExit?.addEventListener('click', () => openExitDialog());
+ui.btnExitCancel?.addEventListener('click', () => closeExitDialog());
+
+ui.btnExitConfirm?.addEventListener('click', () => {
+  const entered = ui.exitPasswordInput?.value ?? '';
+  if (entered === getExitPassword()) {
+    closeExitDialog();
+    void performExit();
+  } else {
+    if (ui.exitPasswordError) ui.exitPasswordError.textContent = 'Incorrect password. Try again.';
+    ui.exitPasswordInput?.focus();
+    ui.exitPasswordInput?.select();
+  }
+});
+
+ui.exitPasswordInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    ui.btnExitConfirm?.click();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeExitDialog();
+  }
+});
+
+// ─── Volume slider (status bar dropdown) ──────────────────────────────────────
+
+const VOLUME_KEY = 'chikku_volume';
+const VOLUME_AUTO_COLLAPSE_MS = 3000;
+
+function getStoredVolume() {
+  try {
+    const stored = localStorage.getItem(VOLUME_KEY);
+    if (stored !== null) return Math.max(0, Math.min(100, parseInt(stored, 10) || 80));
+  } catch { /* ignore */ }
+  return 80;
+}
+
+function persistVolume(vol) {
+  try { localStorage.setItem(VOLUME_KEY, String(vol)); } catch { /* ignore */ }
+}
+
+function updateVolumeIcon(vol) {
+  const svg = ui.volumeIcon?.querySelector('svg');
+  if (!svg) return;
+  const wave1 = svg.querySelector('.vol-wave-1');
+  const wave2 = svg.querySelector('.vol-wave-2');
+  const speaker = svg.querySelector('.vol-speaker');
+
+  if (vol === 0) {
+    if (wave1) wave1.style.opacity = '0';
+    if (wave2) wave2.style.opacity = '0';
+    if (speaker) speaker.style.opacity = '0.4';
+  } else if (vol < 40) {
+    if (wave1) wave1.style.opacity = '0.7';
+    if (wave2) wave2.style.opacity = '0';
+    if (speaker) speaker.style.opacity = '0.9';
+  } else {
+    if (wave1) wave1.style.opacity = '1';
+    if (wave2) wave2.style.opacity = '0.5';
+    if (speaker) speaker.style.opacity = '0.9';
+  }
+}
+
+function applyVolume(vol) {
+  runtime.volume = vol;
+  state.ttsEnabled = vol > 0;
+  // Retarget the clip that is playing right now, not just the next one.
+  if (runtime.ttsAudio) runtime.ttsAudio.volume = Math.max(0, Math.min(1, vol / 100));
+  window.chikku.tts.setVolume?.(vol / 100);
+  window.chikku.tts.setEnabled(state.ttsEnabled);
+  if (vol === 0) stopSpeaking();
+  updateVolumeIcon(vol);
+}
+
+function expandVolumeDropdown() {
+  if (!ui.volumeDropdown) return;
+  ui.volumeDropdown.classList.add('visible');
+  if (runtime.volumeCollapseTimer) clearTimeout(runtime.volumeCollapseTimer);
+  runtime.volumeCollapseTimer = setTimeout(() => {
+    ui.volumeDropdown?.classList.remove('visible');
+  }, VOLUME_AUTO_COLLAPSE_MS);
+}
+
+function collapseVolumeDropdown() {
+  ui.volumeDropdown?.classList.remove('visible');
+  if (runtime.volumeCollapseTimer) {
+    clearTimeout(runtime.volumeCollapseTimer);
+    runtime.volumeCollapseTimer = 0;
+  }
+}
+
+ui.volumeIcon?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (ui.volumeDropdown?.classList.contains('visible')) {
+    collapseVolumeDropdown();
+  } else {
+    expandVolumeDropdown();
+  }
+});
+
+ui.volumeSlider?.addEventListener('input', () => {
+  const vol = Math.max(0, Math.min(100, parseInt(ui.volumeSlider.value, 10) || 0));
+  applyVolume(vol);
+  persistVolume(vol);
+  expandVolumeDropdown(); // keep the dropdown open while dragging
+});
+
+document.addEventListener('click', (e) => {
+  if (!ui.volumeDropdown?.classList.contains('visible')) return;
+  if (ui.volumeIcon?.contains(e.target) || ui.volumeDropdown.contains(e.target)) return;
+  collapseVolumeDropdown();
+});
+
+// ─── Text input panel (slide-up) ──────────────────────────────────────────────
+
+const TEXT_MAX_CHARS = 500;
+const TEXT_WARN_THRESHOLD = 400;
+
+function toggleTextPanel() {
+  if (!ui.textPanel) return;
+  if (ui.textPanel.classList.contains('visible')) closeTextPanel();
+  else openTextPanel();
+}
+
+function openTextPanel() {
+  if (!ui.textPanel) return;
+  ui.textPanel.classList.add('visible');
+  if (ui.textPanelField) {
+    ui.textPanelField.value = '';
+    updateTextCharCount();
+    setTimeout(() => ui.textPanelField.focus(), 150);
+  }
+}
+
+function closeTextPanel() {
+  if (!ui.textPanel) return;
+  ui.textPanel.classList.remove('visible');
+  if (ui.textPanelField) {
+    ui.textPanelField.blur();
+    ui.textPanelField.value = '';
+  }
+  updateTextCharCount();
+}
+
+function updateTextCharCount() {
+  if (!ui.textPanelCount || !ui.textPanelField) return;
+  const len = ui.textPanelField.value.length;
+  if (len > TEXT_WARN_THRESHOLD) {
+    ui.textPanelCount.textContent = `${len}/${TEXT_MAX_CHARS}`;
+    ui.textPanelCount.classList.toggle('near-limit', len >= TEXT_MAX_CHARS - 20);
+  } else {
+    ui.textPanelCount.textContent = '';
+    ui.textPanelCount.classList.remove('near-limit');
+  }
+}
+
+async function submitTextPanel() {
+  if (!ui.textPanelField) return;
+  const text = ui.textPanelField.value.trim();
+  if (!text || state.isProcessing) return;
+  closeTextPanel();
+  // Stop the mic first — otherwise it records the spoken answer.
+  if (state.isRecording) await stopRecordingWithoutSubmit();
+  stopSpeaking();
+  await handleQuery(text);
+}
+
+/** Tear the mic down and throw away the captured audio (typed query wins). */
+async function stopRecordingWithoutSubmit() {
+  state.isRecording = false;
+  setMicActive(false);
+  state.scriptProcessor?.disconnect();
+  state.mediaStream?.getTracks().forEach((t) => t.stop());
+  await state.audioContext?.close().catch(() => {});
+  state.pcmChunks = [];
+  syncAvatarState();
+}
+
+ui.textPanelCancel?.addEventListener('click', () => closeTextPanel());
+ui.textPanelSend?.addEventListener('click', () => void submitTextPanel());
+ui.textPanelClear?.addEventListener('click', () => {
+  if (!ui.textPanelField) return;
+  ui.textPanelField.value = '';
+  updateTextCharCount();
+  ui.textPanelField.focus();
+});
+
+ui.textPanelField?.addEventListener('input', updateTextCharCount);
+ui.textPanelField?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    void submitTextPanel();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeTextPanel();
+  }
+});
+
+// Tapping the idle avatar starts listening, same as the mic button.
+ui.idleOverlay?.addEventListener('click', () => {
+  if (!state.isRecording && !state.isProcessing && !state.isSpeaking) void toggleRecording();
 });
 
 // ─── Whisper events from main process ─────────────────────────────────────────
@@ -470,33 +1091,7 @@ window.chikku.on('whisper:ready', () => {
 
 window.chikku.on('whisper:error', (errMsg) => {
   log('error', `Whisper error: ${errMsg}`);
-  // App still works for text but STT will fail gracefully
-});
-
-// ─── Text-to-Speech (native subprocess via main process) ─────────────────────
-
-/** Speak text — delegates to main process (say on mac, Piper on Linux/Pi). */
-function speak(text) {
-  if (!state.ttsEnabled) return;
-  window.chikku.tts.speak(text); // fire-and-forget; main process manages queue
-}
-
-/** Stop TTS immediately (called when user starts recording). */
-function stopSpeaking() {
-  window.chikku.tts.stop();
-}
-
-// Mute / unmute button
-ui.btnMute.addEventListener('click', () => {
-  state.ttsEnabled = !state.ttsEnabled;
-  window.chikku.tts.setEnabled(state.ttsEnabled);
-  if (!state.ttsEnabled) {
-    ui.btnMute.textContent = '🔇 Muted';
-    ui.btnMute.classList.add('muted');
-  } else {
-    ui.btnMute.textContent = '🔊 Voice';
-    ui.btnMute.classList.remove('muted');
-  }
+  // App still works for typed queries; STT will fail gracefully
 });
 
 // ─── Utils ────────────────────────────────────────────────────────────────────
@@ -506,7 +1101,14 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 // ─── Boot sequence ────────────────────────────────────────────────────────────
 
 (async () => {
+  startClock();
+  startWeather();
+
+  const vol = getStoredVolume();
+  if (ui.volumeSlider) ui.volumeSlider.value = String(vol);
+  applyVolume(vol);
+
   showPage('splash');
-  await delay(5000);          // splash duration
+  await delay(parseInt(CONFIG.splashDurationMs || 3000, 10));
   await runLoading();
 })();
