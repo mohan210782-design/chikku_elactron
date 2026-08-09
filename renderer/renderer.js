@@ -36,6 +36,12 @@ const runtime = {
   suppressIdleOverlay: false,
   ttsAudio: null,          // currently playing HTMLAudioElement, if any
   ttsFinish: null,         // resolver for the in-flight playClip promise
+  // Filler speech played over the silent stages of a turn
+  fillerClips: null,       // { STAGE: [clip, …] } once warmed by main
+  fillerAudio: null,       // filler HTMLAudioElement, kept apart from ttsAudio
+  fillerTimer: 0,          // grace-delay timer before a filler is allowed to speak
+  fillerLastIdx: {},       // last phrase index played per stage, to avoid repeats
+  fillerIdleTimer: 0,      // hysteresis before the avatar drops back to THINKING
 };
 
 const avatar = { manager: null };
@@ -102,7 +108,18 @@ const ui = {
   btnBargeIn:  document.getElementById('btn-barge-in'),
 };
 
-const WELCOME_TEXT = "Hello! I'm Chikku, your Hotel Saigon assistant. How can I help you today?";
+// Filled from .env via the main process at startup (see loadBranding). The
+// fallbacks name no vertical — this build ships to hotels, offices and malls.
+let WELCOME_TEXT = "Hello! I'm Chikku, your virtual assistant. How can I help you today?";
+let BACKEND_NAME = 'the assistant server';
+
+async function loadBranding() {
+  try {
+    const b = await window.chikku.branding();
+    if (b?.welcomeText) WELCOME_TEXT = b.welcomeText;
+    if (b?.backendName) BACKEND_NAME = b.backendName;
+  } catch { /* keep the neutral defaults */ }
+}
 
 // ─── Page navigation ──────────────────────────────────────────────────────────
 
@@ -302,10 +319,12 @@ async function runLoading() {
   showPage('loading');
   setLoadingStatus('Connecting to API…');
 
+  await loadBranding();   // greeting + server label come from .env
+
   const healthRes = await window.chikku.api.healthCheck();
   updateConnectionStatus(!!healthRes.healthy);
   if (!healthRes.healthy) {
-    showLoadingError('API is not available.\nMake sure the saigonbot server is running.');
+    showLoadingError(`API is not available.\nMake sure ${BACKEND_NAME} is running.`);
     return;
   }
 
@@ -344,11 +363,19 @@ async function runLoading() {
   syncAvatarState();
   startHealthPoll();
 
-  appendBotMessage(WELCOME_TEXT);
   setStatus('idle', 'Tap the mic to speak');
 
   await delay(600); // let the page render before speaking
-  await speak(WELCOME_TEXT);
+
+  // Same rule as a normal reply: the greeting bubble appears with the voice.
+  let greeted = false;
+  const showGreeting = () => { if (!greeted) { greeted = true; appendBotMessage(WELCOME_TEXT); } };
+  await speak(WELCOME_TEXT, showGreeting);
+  showGreeting();   // TTS muted or unavailable — still show the greeting
+
+  // Warm filler clips only now: synthesis is single-slot in main, so warming
+  // earlier would fight the welcome message for the TTS child process.
+  loadFillers();
 }
 
 function setLoadingStatus(msg) {
@@ -508,7 +535,9 @@ async function transcribeAndSend(wavUint8) {
   setMicDisabled(true);
   setStatus('thinking', '🔍 Transcribing speech…');
 
+  startFiller('TRANSCRIBING');
   const sttRes = await window.chikku.stt.transcribe(wavUint8);
+  stopFiller();
 
   if (!sttRes.success || !sttRes.text) {
     setStatus('', sttRes.error || 'Could not understand speech — try again');
@@ -534,30 +563,46 @@ async function handleQuery(query, { alreadyProcessing = false } = {}) {
   setStatus('thinking', '⏳ Getting response…');
   const thinkingEl = appendThinking();
 
+  startFiller('THINKING');
   const apiRes = await window.chikku.api.sendMessage(query, state.conversationId);
+  stopFiller();
 
-  thinkingEl.remove();
   hideLiveQuery();
 
+  // The bubble is rendered when the voice starts, not when the reply arrives —
+  // text, audio and the speaking avatar then all land on the same frame. The
+  // typing dots stay up until that moment so the wait doesn't look like a stall.
   let reply = null;
+  let renderReply;
   if (!apiRes.success || !apiRes.result) {
     reply = '⚠ Sorry, I couldn\'t reach the server. Please try again.';
-    appendBotMessage(reply, null, { isError: true });
+    renderReply = () => appendBotMessage(reply, null, { isError: true });
     updateConnectionStatus(false);
     setStatus('', 'API error — try again');
   } else {
     const { response, items } = apiRes.result;
     reply = response;
-    appendBotMessage(response, items);
+    renderReply = () => appendBotMessage(response, items);
     updateConnectionStatus(true);
     state.messageCount++;
     await window.chikku.session.update(state.messageCount);
   }
 
+  // Render at most once, whichever comes first: voice starting, or speak()
+  // returning (TTS muted, synthesis failed, barge-in — the text must not vanish).
+  let rendered = false;
+  const showReply = () => {
+    if (rendered) return;
+    rendered = true;
+    thinkingEl.remove();
+    renderReply();
+  };
+
   state.isProcessing = false;
   setMicDisabled(false);
 
-  await speak(reply);
+  await speak(reply, showReply);
+  showReply();
   setStatus('idle', 'Tap the mic to speak');
 }
 
@@ -705,7 +750,7 @@ function escHtml(s) {
  * Playback lives here rather than in main so one code path covers every
  * platform and the volume slider maps straight onto Audio.volume.
  */
-function playClip(clip) {
+function playClip(clip, onStart) {
   return new Promise((resolve) => {
     stopClip();
     const audio = new Audio(`data:${clip.mime};base64,${clip.data}`);
@@ -730,6 +775,7 @@ function playClip(clip) {
       state.isSpeaking = true;
       runtime.suppressIdleOverlay = false;
       syncAvatarState();
+      onStart?.();          // chat bubble appears on this frame too
     };
     audio.onended = finish;
     audio.onerror = () => { log('warn', 'TTS playback failed'); finish(); };
@@ -750,8 +796,122 @@ function stopClip() {
   if (finish) finish();
 }
 
+// ─── Filler speech ────────────────────────────────────────────────────────────
+// Transcription, the backend call and voice synthesis each leave the kiosk
+// silent for seconds. A short pre-synthesised line covers each of those gaps.
+// Rules: never add latency (clips are cached, and a stage that finishes inside
+// the grace window says nothing), and never overlap the real answer.
+
+const FILLER_GRACE_MS   = 700;   // a stage must outlast this before we speak
+const FILLER_FADE_MS    = 80;    // fade on cut — kills the click, not the pace
+const FILLER_IDLE_HOLD  = 500;   // hysteresis before the avatar leaves SPEAKING
+
+/** Pull the filler cache from main. Called once the welcome speech is done. */
+async function loadFillers() {
+  try {
+    const res = await window.chikku.tts.fillers();
+    if (res?.success && res.fillers) {
+      runtime.fillerClips = res.fillers;
+      const n = Object.values(res.fillers).reduce((sum, a) => sum + a.length, 0);
+      log('info', `Filler clips ready: ${n}`);
+    }
+  } catch (err) {
+    log('warn', `Filler warm failed: ${err.message}`);   // cosmetic — ignore
+  }
+}
+
+/** Pick a clip for a stage, avoiding an immediate repeat of the same phrase. */
+function pickFiller(stage) {
+  const clips = runtime.fillerClips?.[stage];
+  if (!clips?.length) return null;
+  if (clips.length === 1) return clips[0];
+  const last = runtime.fillerLastIdx[stage] ?? -1;
+  let idx = Math.floor(Math.random() * clips.length);
+  if (idx === last) idx = (idx + 1) % clips.length;
+  runtime.fillerLastIdx[stage] = idx;
+  return clips[idx];
+}
+
+/**
+ * Arm a filler for `stage`. Nothing is spoken unless the stage is still running
+ * FILLER_GRACE_MS later, so quick turns stay silent.
+ */
+function startFiller(stage) {
+  stopFiller();
+  if (!state.ttsEnabled || runtime.volume === 0) return;   // muted — stay quiet
+  if (!runtime.fillerClips) return;                        // not warmed yet
+  // Guard on the answer's audio, not state.isSpeaking: that flag stays true
+  // through the hysteresis hold and would suppress the next stage's filler.
+  if (runtime.ttsAudio) return;
+
+  runtime.fillerTimer = setTimeout(() => {
+    runtime.fillerTimer = 0;
+    const clip = pickFiller(stage);
+    if (!clip || runtime.ttsAudio) return;
+
+    const audio = new Audio(`data:${clip.mime};base64,${clip.data}`);
+    audio.volume = Math.max(0, Math.min(1, runtime.volume / 100));
+    runtime.fillerAudio = audio;
+
+    // Filler is speech, so the mouth must move with it — same rule as the answer.
+    audio.onplaying = () => {
+      clearTimeout(runtime.fillerIdleTimer);
+      runtime.fillerIdleTimer = 0;
+      state.isSpeaking = true;
+      runtime.suppressIdleOverlay = false;
+      syncAvatarState();
+    };
+    const clear = () => { if (runtime.fillerAudio === audio) runtime.fillerAudio = null; };
+    audio.onended = () => { clear(); releaseFillerAvatar(); };
+    audio.onerror = clear;
+    audio.play().catch(clear);
+  }, FILLER_GRACE_MS);
+}
+
+/**
+ * Cut the filler now. The stage it covered has finished, so latency wins over
+ * politeness — but fade briefly so the cut is not an audible click.
+ */
+function stopFiller() {
+  clearTimeout(runtime.fillerTimer);
+  runtime.fillerTimer = 0;
+
+  const audio = runtime.fillerAudio;
+  if (!audio) return;
+  runtime.fillerAudio = null;
+
+  const step = audio.volume / (FILLER_FADE_MS / 20);
+  const fade = setInterval(() => {
+    const next = audio.volume - step;
+    if (next <= 0) {
+      clearInterval(fade);
+      try { audio.pause(); audio.src = ''; } catch { /* already torn down */ }
+    } else {
+      audio.volume = next;
+    }
+  }, 20);
+
+  releaseFillerAvatar();
+}
+
+/**
+ * Drop the avatar out of SPEAKING once filler stops — but only after a short
+ * hold. Stages run back to back, so without this the face flickers
+ * SPEAKING→THINKING→SPEAKING at every boundary.
+ */
+function releaseFillerAvatar() {
+  clearTimeout(runtime.fillerIdleTimer);
+  runtime.fillerIdleTimer = setTimeout(() => {
+    runtime.fillerIdleTimer = 0;
+    // The real answer may have started talking in the meantime — leave it alone.
+    if (runtime.fillerAudio || runtime.ttsAudio) return;
+    state.isSpeaking = false;
+    syncAvatarState();
+  }, FILLER_IDLE_HOLD);
+}
+
 /** Speak text and hold the SPEAKING avatar state until playback finishes. */
-async function speak(text) {
+async function speak(text, onStart) {
   if (!state.ttsEnabled || !text) return;
 
   // Synthesis (edge-tts hits the network) runs before a single sample exists.
@@ -761,8 +921,10 @@ async function speak(text) {
   syncAvatarState();
 
   try {
+    startFiller('SYNTHESIZING');
     const res = await window.chikku.tts.speak(text);
-    if (res?.success && res.clip) await playClip(res.clip);
+    stopFiller();   // must never overlap the answer
+    if (res?.success && res.clip) await playClip(res.clip, onStart);
     else if (res?.error) log('warn', `TTS error: ${res.error}`);
   } catch (err) {
     log('warn', `TTS error: ${err.message}`);
@@ -775,6 +937,7 @@ async function speak(text) {
 
 /** Stop TTS immediately (barge-in, or when the user starts recording). */
 function stopSpeaking() {
+  stopFiller();               // barge-in silences filler too
   stopClip();                 // kill playback in this process
   window.chikku.tts.stop();   // kill any in-flight synthesis in main
   if (state.isSpeaking) {

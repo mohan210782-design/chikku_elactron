@@ -11,6 +11,35 @@ const SessionManager = require('./src/session-manager');
 const WhisperSTT = require('./src/whisper-stt');
 const TTSEngine = require('./src/tts-engine');
 
+// Deployment-specific wording. The same build ships to hotels, corporate
+// receptions and malls, so nothing user-facing may name a vertical in code —
+// defaults stay neutral and each site overrides them in .env.
+const BRANDING = {
+  assistantName: process.env.ASSISTANT_NAME || 'Chikku',
+  venueName:     process.env.VENUE_NAME     || '',
+  welcomeText:   process.env.WELCOME_TEXT   || '',
+  backendName:   process.env.BACKEND_NAME   || 'the assistant server',
+};
+
+/**
+ * "Chikku – Hotel Saigon" when a venue is set, otherwise just the name.
+ * APP_TITLE overrides both — useful when name and venue would read redundantly
+ * (assistant "Chikku" at venue "Chikku Robotics").
+ */
+function appTitle() {
+  if (process.env.APP_TITLE) return process.env.APP_TITLE;
+  return BRANDING.venueName
+    ? `${BRANDING.assistantName} – ${BRANDING.venueName}`
+    : BRANDING.assistantName;
+}
+
+/** Greeting spoken and shown at startup. Neutral unless .env says otherwise. */
+function welcomeText() {
+  if (BRANDING.welcomeText) return BRANDING.welcomeText;
+  const where = BRANDING.venueName ? ` your ${BRANDING.venueName} assistant` : ' your virtual assistant';
+  return `Hello! I'm ${BRANDING.assistantName},${where}. How can I help you today?`;
+}
+
 let mainWindow = null;
 
 const apiClient = new APIClient();
@@ -32,7 +61,7 @@ function createWindow() {
     frame: !fullscreen,
     resizable: true,
     backgroundColor: '#0a0e27',
-    title: 'Chikku – Hotel Saigon Chatbot',
+    title: appTitle(),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -83,6 +112,19 @@ ipcMain.handle('tts:speak', async (_event, text) => {
     return { success: true, clip };
   } catch (err) {
     logger.error('TTS error:', err.message);
+    return { success: false, error: err.message };
+  }
+});
+
+// Warms the filler cache on first call, then returns it. The renderer calls
+// this once the welcome message has finished speaking, so warming never
+// competes with real speech for the TTS child process.
+ipcMain.handle('tts:fillers', async () => {
+  try {
+    const fillers = await ttsEngine.warmFillers();
+    return { success: true, fillers };
+  } catch (err) {
+    logger.warn('Filler warm failed:', err.message);
     return { success: false, error: err.message };
   }
 });
@@ -180,6 +222,15 @@ ipcMain.handle('session:update', (_event, { messageCount }) => {
 ipcMain.handle('app:log', (_event, level, message) => {
   if (logger[level]) logger[level](`[Renderer] ${message}`);
 });
+
+// ─── IPC: Branding ───────────────────────────────────────────────────────────
+
+// Deployment wording lives in .env, which only the main process reads.
+ipcMain.handle('app:branding', () => ({
+  assistantName: BRANDING.assistantName,
+  welcomeText:   welcomeText(),
+  backendName:   BRANDING.backendName,
+}));
 
 // ─── App lifecycle ────────────────────────────────────────────────────────────
 

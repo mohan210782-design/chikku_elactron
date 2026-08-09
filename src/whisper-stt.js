@@ -20,13 +20,19 @@ const MODEL_FILES = {
   'medium.en': 'ggml-medium.en.bin',
 };
 
-// Restaurant vocabulary prompt — helps Whisper recognise domain terms correctly
-const WHISPER_PROMPT =
-  'Restaurant menu food order. Non-veg vegetarian vegan. ' +
-  'Chicken mutton fish prawn seafood egg. ' +
-  'Breakfast lunch dinner dessert drinks. ' +
-  'Idly dosa vada sambar chutney biryani curry naan roti. ' +
-  'Spicy mild price recommend starter main course.';
+// Vocabulary hint for Whisper. This BIASES recognition toward the words it
+// contains, so it must match the deployment: a restaurant word list running at a
+// mall kiosk actively mis-transcribes ordinary questions into food terms.
+//
+// The default is domain-neutral (generic front-desk phrasing only). Set
+// WHISPER_PROMPT in .env to the vocabulary of the site being deployed to —
+// dishes for a hotel, department names for a mall, product lines for a company.
+const DEFAULT_WHISPER_PROMPT =
+  'Hello please thank you. Can you tell me where I can find. ' +
+  'What are the timings, opening hours, location, directions, contact. ' +
+  'Booking availability price information help.';
+
+const WHISPER_PROMPT = process.env.WHISPER_PROMPT || DEFAULT_WHISPER_PROMPT;
 
 // In a packaged build node_modules lives inside app.asar, where an executable
 // cannot be spawned. electron-builder's asarUnpack mirrors it to

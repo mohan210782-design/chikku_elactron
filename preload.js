@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('chikku', {
   tts: {
     speak:      (text)    => ipcRenderer.invoke('tts:speak', text),
     stop:       ()        => ipcRenderer.invoke('tts:stop'),
+    // Pre-synthesised filler clips, keyed by stage. Warms on first call.
+    fillers:    ()        => ipcRenderer.invoke('tts:fillers'),
     setEnabled: (enabled) => ipcRenderer.invoke('tts:set-enabled', enabled),
     // volume: 0.0 – 1.0
     setVolume:  (volume)  => ipcRenderer.invoke('tts:set-volume', volume),
@@ -37,6 +39,9 @@ contextBridge.exposeInMainWorld('chikku', {
 
   // Logging from renderer → main
   log: (level, message) => ipcRenderer.invoke('app:log', level, message),
+
+  // Deployment-specific wording (assistant name, greeting, backend label)
+  branding: () => ipcRenderer.invoke('app:branding'),
 
   // Events from main → renderer
   on: (channel, callback) => {

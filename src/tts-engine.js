@@ -72,6 +72,31 @@ const MIME_BY_EXT = {
   '.aiff': 'audio/aiff',
 };
 
+// Short lines spoken to cover the silent stages of a turn (transcribe → query →
+// synthesis). Synthesised once at startup and held in memory: generating one on
+// demand would cost the same ~2s the filler exists to hide.
+//
+// Keep the defaults domain-neutral. The same build is deployed across verticals
+// — hotel, corporate reception, mall — so nothing here may assume what is being
+// asked about. Per-deployment wording goes in .env, not in this file.
+const DEFAULT_FILLERS = {
+  TRANSCRIBING: ['Just a moment…', 'Give me a second…'],
+  THINKING:     ['Let me look that up…', 'Checking that for you…'],
+  SYNTHESIZING: ['One moment…', 'Right away…'],
+};
+
+/** Read a stage's phrases from .env (pipe-separated), else use the default. */
+function fillerPhrases(stage) {
+  const raw = process.env[`FILLER_${stage}`];
+  if (!raw) return DEFAULT_FILLERS[stage];
+  const parsed = raw.split('|').map((s) => s.trim()).filter(Boolean);
+  return parsed.length ? parsed : DEFAULT_FILLERS[stage];
+}
+
+const FILLER_PHRASES = Object.fromEntries(
+  Object.keys(DEFAULT_FILLERS).map((stage) => [stage, fillerPhrases(stage)])
+);
+
 class TTSEngine {
   constructor() {
     this._proc     = null;
@@ -79,6 +104,7 @@ class TTSEngine {
     this._volume   = 1;      // 0.0 – 1.0, kept for API compatibility
     this._edgeBin  = findEdgeTts();
     this._seq      = 0;      // temp-filename counter, avoids Date.now() collisions
+    this._fillers  = null;   // { STAGE: [{mime,data}, …] } once warmed
 
     logger.info(`TTSEngine: platform=${PLATFORM} arch=${ARCH}`);
     logger.info(`TTSEngine: edge-tts binary = ${this._edgeBin || 'NOT FOUND — will use system TTS'}`);
@@ -116,7 +142,49 @@ class TTSEngine {
   async synthesize(text) {
     if (!this._enabled || !text?.trim()) return null;
     this.stop();
+    return this._synthClip(text);
+  }
 
+  /**
+   * Warm the filler cache. Idempotent — repeated calls share one run.
+   *
+   * Deliberately driven by the renderer *after* the welcome message finishes:
+   * synthesize() calls stop(), so warming concurrently with real speech would
+   * have the two killing each other's child process.
+   *
+   * @returns {Promise<Object<string, Array<{mime:string,data:string}>>>}
+   */
+  warmFillers() {
+    if (this._fillersPromise) return this._fillersPromise;
+
+    this._fillersPromise = (async () => {
+      const out = {};
+      for (const [stage, phrases] of Object.entries(FILLER_PHRASES)) {
+        out[stage] = [];
+        for (const phrase of phrases) {
+          try {
+            const clip = await this._synthClip(phrase);
+            if (clip) out[stage].push(clip);
+          } catch (err) {
+            // A missing filler is cosmetic — never let it break a real turn.
+            logger.warn(`warmFillers: "${phrase}" failed — ${err.message}`);
+          }
+        }
+      }
+      this._fillers = out;
+      const total = Object.values(out).reduce((n, arr) => n + arr.length, 0);
+      logger.info(`TTSEngine: ${total} filler clips cached`);
+      return out;
+    })();
+
+    return this._fillersPromise;
+  }
+
+  /** Cached filler clips, or null if warming has not finished. */
+  get fillers() { return this._fillers; }
+
+  /** Synthesise one clip. Shared by speech and filler warming. */
+  async _synthClip(text) {
     const clean = this._cleanText(text);
     if (!clean) return null;
     logger.info(`TTS synthesising: "${clean.slice(0, 60)}…"`);
