@@ -9,6 +9,9 @@ contextBridge.exposeInMainWorld('chikku', {
     stop:       ()        => ipcRenderer.invoke('tts:stop'),
     // Pre-synthesised filler clips, keyed by stage. Warms on first call.
     fillers:    ()        => ipcRenderer.invoke('tts:fillers'),
+    // Queued synthesis — does not cancel work already in flight.
+    speakQueued: (text)   => ipcRenderer.invoke('tts:speak-queued', text),
+    cancelAll:  ()        => ipcRenderer.invoke('tts:cancel-all'),
     setEnabled: (enabled) => ipcRenderer.invoke('tts:set-enabled', enabled),
     // volume: 0.0 – 1.0
     setVolume:  (volume)  => ipcRenderer.invoke('tts:set-volume', volume),
@@ -26,6 +29,10 @@ contextBridge.exposeInMainWorld('chikku', {
     newConversation: () => ipcRenderer.invoke('api:new-conversation'),
     sendMessage: (query, conversationId) =>
       ipcRenderer.invoke('api:send-message', { query, conversationId }),
+    // Resolves when the stream ends; events arrive on the 'chat:event' channel.
+    sendMessageStream: (query, conversationId) =>
+      ipcRenderer.invoke('api:send-message-stream', { query, conversationId }),
+    cancelStream: () => ipcRenderer.invoke('api:cancel-stream'),
   },
 
   // Session persistence
@@ -45,7 +52,7 @@ contextBridge.exposeInMainWorld('chikku', {
 
   // Events from main → renderer
   on: (channel, callback) => {
-    const allowedChannels = ['whisper:ready', 'whisper:error'];
+    const allowedChannels = ['whisper:ready', 'whisper:error', 'chat:event'];
     if (allowedChannels.includes(channel)) {
       ipcRenderer.on(channel, (_event, ...args) => callback(...args));
     }

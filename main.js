@@ -134,6 +134,23 @@ ipcMain.handle('tts:stop', () => {
   return { success: true };
 });
 
+// Queued variant — used for sentence-by-sentence streaming speech, where a new
+// sentence must not cancel the one still rendering.
+ipcMain.handle('tts:speak-queued', async (_event, text) => {
+  try {
+    const clip = await ttsEngine.synthesizeQueued(text);
+    return { success: true, clip };
+  } catch (err) {
+    logger.error('Queued TTS error:', err.message);
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle('tts:cancel-all', () => {
+  ttsEngine.cancelAll();
+  return { success: true };
+});
+
 ipcMain.handle('tts:set-enabled', (_event, enabled) => {
   ttsEngine.enabled = enabled;
   return { success: true };
@@ -186,6 +203,39 @@ ipcMain.handle('api:send-message', async (_event, { query, conversationId }) => 
     logger.error('API send-message error:', err.message);
     return { success: false, error: err.message };
   }
+});
+
+// ─── IPC: Streaming chat ─────────────────────────────────────────────────────
+
+// Unlike every other channel here, this one pushes: the handler stays open for
+// the life of the stream and forwards each SSE event to the renderer as it
+// arrives, resolving only when the stream ends.
+let activeStream = null;
+
+ipcMain.handle('api:send-message-stream', async (event, { query, conversationId }) => {
+  activeStream?.abort();                 // only one stream at a time
+  const controller = new AbortController();
+  activeStream = controller;
+  const wc = event.sender;
+
+  try {
+    await apiClient.streamMessage(query, conversationId, (ev) => {
+      if (!wc.isDestroyed()) wc.send('chat:event', ev);
+    }, controller.signal);
+    return { success: true };
+  } catch (err) {
+    if (controller.signal.aborted) return { success: false, aborted: true };
+    logger.warn(`Stream failed: ${err.message}`);
+    return { success: false, error: err.message };
+  } finally {
+    if (activeStream === controller) activeStream = null;
+  }
+});
+
+ipcMain.handle('api:cancel-stream', () => {
+  activeStream?.abort();
+  activeStream = null;
+  return { success: true };
 });
 
 // ─── IPC: Session ────────────────────────────────────────────────────────────

@@ -105,6 +105,8 @@ class TTSEngine {
     this._edgeBin  = findEdgeTts();
     this._seq      = 0;      // temp-filename counter, avoids Date.now() collisions
     this._fillers  = null;   // { STAGE: [{mime,data}, …] } once warmed
+    this._chain    = Promise.resolve();  // serialises queued synthesis
+    this._gen      = 0;      // bumped by cancelAll() to drop queued jobs
 
     logger.info(`TTSEngine: platform=${PLATFORM} arch=${ARCH}`);
     logger.info(`TTSEngine: edge-tts binary = ${this._edgeBin || 'NOT FOUND — will use system TTS'}`);
@@ -143,6 +145,35 @@ class TTSEngine {
     if (!this._enabled || !text?.trim()) return null;
     this.stop();
     return this._synthClip(text);
+  }
+
+  /**
+   * Synthesise without cancelling what is already running.
+   *
+   * Streaming speaks a reply sentence by sentence, so sentence 2 must be
+   * rendering while sentence 1 still plays. synthesize() cannot do that — it
+   * calls stop(), which would kill the previous sentence's child process
+   * mid-write. Jobs here run strictly in call order, which is also the order
+   * the renderer plays them in.
+   *
+   * @returns {Promise<{mime,data}|null>} null if cancelled while queued
+   */
+  synthesizeQueued(text) {
+    const gen = this._gen;
+    const job = this._chain.then(() => {
+      if (gen !== this._gen) return null;          // cancelAll() ran while queued
+      if (!this._enabled || !text?.trim()) return null;
+      return this._synthClip(text);
+    });
+    // Keep the chain alive regardless of this job's outcome.
+    this._chain = job.then(() => {}, () => {});
+    return job;
+  }
+
+  /** Drop every queued job and kill the running one (barge-in, new chat). */
+  cancelAll() {
+    this._gen += 1;
+    this.stop();
   }
 
   /**
@@ -365,7 +396,9 @@ class TTSEngine {
       .replace(/^[-*]\s+/gm, '')             // - bullets
       .replace(/^\d+\.\s+/gm, '')            // 1. numbered
       .replace(/\[(.+?)\]\(.+?\)/g, '$1')   // [link](url)
-      .replace(/🌟|🙏|😊|👋|🧑‍🍳|📞|📍/g, '') // strip emojis that TTS reads weirdly
+      // Strip emoji and pictographs wholesale — a hardcoded list missed things
+      // like 🤖, which the backend uses freely and TTS reads aloud.
+      .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, '')
       .replace(/\n{2,}/g, '. ')              // paragraph → pause
       .replace(/\n/g, ' ')
       .replace(/\s{2,}/g, ' ')

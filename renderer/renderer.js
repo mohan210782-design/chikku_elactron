@@ -551,7 +551,13 @@ async function transcribeAndSend(wavUint8) {
   await handleQuery(sttRes.text, { alreadyProcessing: true });
 }
 
-/** Send a query (spoken or typed) to the backend and render the answer. */
+/**
+ * Send a query (spoken or typed) and render the answer.
+ *
+ * Prefers POST /chat/stream so speech can begin on the first finished sentence
+ * instead of after the whole reply plus its synthesis. Falls back to the
+ * blocking /chat/text path if streaming fails before delivering anything.
+ */
 async function handleQuery(query, { alreadyProcessing = false } = {}) {
   if (!alreadyProcessing) {
     state.isProcessing = true;
@@ -563,6 +569,24 @@ async function handleQuery(query, { alreadyProcessing = false } = {}) {
   setStatus('thinking', '⏳ Getting response…');
   const thinkingEl = appendThinking();
 
+  const streamed = STREAMING_ENABLED
+    ? await runStreamingTurn(query, thinkingEl)
+    : false;
+  if (!streamed) await runBlockingTurn(query, thinkingEl);
+
+  state.isProcessing = false;
+  state.isSpeaking = false;
+  runtime.suppressIdleOverlay = false;
+  setMicDisabled(false);
+  // Must re-sync: the turn cleared isSpeaking while isProcessing was still set,
+  // so the avatar was left on THINKING — which keeps the action row hidden and
+  // the mic button off screen.
+  syncAvatarState();
+  setStatus('idle', 'Tap the mic to speak');
+}
+
+/** Original non-streaming turn. Kept as the fallback path. */
+async function runBlockingTurn(query, thinkingEl) {
   startFiller('THINKING');
   const apiRes = await window.chikku.api.sendMessage(query, state.conversationId);
   stopFiller();
@@ -598,12 +622,207 @@ async function handleQuery(query, { alreadyProcessing = false } = {}) {
     renderReply();
   };
 
-  state.isProcessing = false;
-  setMicDisabled(false);
-
   await speak(reply, showReply);
   showReply();
-  setStatus('idle', 'Tap the mic to speak');
+}
+
+// ─── Streaming turn ───────────────────────────────────────────────────────────
+// /chat/stream emits: one `items` event, then `token` events, periodic `text`
+// snapshots (ignored — tokens are accumulated here), and finally `done`.
+//
+// Tokens are buffered into sentences. Each finished sentence is sent for
+// synthesis immediately, so sentence N+1 renders while sentence N is still
+// playing, and its text appears the moment its own audio starts.
+
+const STREAMING_ENABLED = CONFIG.streaming !== false;
+const SENTENCE_MIN_CHARS = 24;   // below this, keep buffering — avoids choppy clips
+
+// Trailing abbreviations whose full stop does not end a sentence.
+const ABBREV_RE = /\b(?:mr|mrs|ms|dr|prof|sr|jr|st|rs|no|vs|etc|approx|dept|inc|ltd|e\.g|i\.e)\.$/i;
+
+let streamTurn = null;   // the in-flight turn, so barge-in can abort it
+
+/**
+ * Index just past the first sentence boundary in `buf`, or -1 if none.
+ * Skips decimals ("3.5", "Rs. 1,250.00") and common abbreviations, both of
+ * which are everywhere in a price-bearing knowledge base.
+ */
+function sentenceEnd(buf) {
+  for (let i = 0; i < buf.length; i++) {
+    const c = buf[i];
+    if (c === '\n') return i + 1;
+    if (c !== '.' && c !== '!' && c !== '?' && c !== '…') continue;
+    // 3.5 — a decimal point, not a full stop
+    if (c === '.' && /\d/.test(buf[i - 1] || '') && /\d/.test(buf[i + 1] || '')) continue;
+    // Must be followed by whitespace (or end of buffer) to be a boundary
+    const after = buf[i + 1];
+    if (after && !/[\s"'’”)\]]/.test(after)) continue;
+    if (ABBREV_RE.test(buf.slice(0, i + 1).trimEnd())) continue;
+    return i + 1;
+  }
+  return -1;
+}
+
+/** Create the reply bubble on first reveal, replacing the typing dots. */
+function ensureStreamBubble(s) {
+  if (s.body) return;
+  s.thinkingEl?.remove();
+  const row = document.createElement('div');
+  row.className = 'msg-row bot';
+  // Divs, not spans: renderMarkdown emits block elements (<p>, <ul>, <hr>).
+  row.innerHTML = '<div class="bot-bubble"><div class="stream-body"></div><div class="stream-items"></div></div>';
+  ui.chatDisplay.appendChild(row);
+  s.body = row.querySelector('.stream-body');
+  s.itemsSlot = row.querySelector('.stream-items');
+  scrollChat();
+}
+
+/** Show a chunk of the reply. Markdown is re-rendered over all revealed text. */
+function revealChunk(s, text) {
+  if (!text) return;
+  ensureStreamBubble(s);
+  s.revealed += text;
+  s.body.innerHTML = renderMarkdown(s.revealed);
+  scrollChat();
+}
+
+/**
+ * Queue one sentence for speech. Synthesis starts now (main serialises jobs in
+ * call order); playback is drained separately so synthesis runs ahead.
+ */
+function dispatchSpeech(s, text) {
+  if (!text) return;
+
+  // With speech off nothing waits on audio, so reveal straight away.
+  if (!state.ttsEnabled || runtime.volume === 0) { revealChunk(s, text); return; }
+
+  // A whitespace-only chunk is nothing to say but everything to layout: the
+  // backend separates bullets with a blank line, and the splitter hands the
+  // second newline over on its own. Drop it and markdown sees no list block.
+  //
+  // It still has to go through the queue. Revealing it on arrival would put it
+  // ahead of sentences that are only revealed when their audio starts, which
+  // reorders the text and destroys the block structure.
+  const promise = text.trim()
+    ? window.chikku.tts.speakQueued(text.trim()).catch(() => null)
+    : Promise.resolve(null);   // no audio; the pump reveals it in order
+
+  s.clips.push({ text, promise });
+  void pumpStreamPlayback(s);
+}
+
+/** Play queued clips strictly in order, revealing each one's text as it starts. */
+async function pumpStreamPlayback(s) {
+  if (s.pumping) return;
+  s.pumping = true;
+  while (s.clips.length && !s.aborted) {
+    const { text, promise } = s.clips.shift();
+    const res = await promise;
+    if (s.aborted) break;
+    if (res?.success && res.clip) {
+      await playClip(res.clip, () => revealChunk(s, text));
+    } else {
+      revealChunk(s, text);   // synthesis failed — never lose the text
+    }
+  }
+  s.pumping = false;
+}
+
+/** Abort the in-flight streaming turn (barge-in, new chat). */
+function abortStreamingTurn() {
+  const s = streamTurn;
+  if (!s || s.aborted) return;
+  s.aborted = true;
+  s.clips.length = 0;
+  window.chikku.api.cancelStream?.();
+  window.chikku.tts.cancelAll?.();
+}
+
+/**
+ * Run one turn over /chat/stream.
+ * @returns {Promise<boolean>} false if nothing was delivered — caller falls back
+ */
+async function runStreamingTurn(query, thinkingEl) {
+  const s = {
+    thinkingEl,
+    pending: '',      // received but not yet dispatched for speech
+    revealed: '',     // already shown in the bubble
+    full: '',         // everything received
+    items: null,
+    body: null, itemsSlot: null,
+    clips: [], pumping: false,
+    aborted: false, gotText: false, backendError: null,
+  };
+  streamTurn = s;
+  runtime.suppressIdleOverlay = true;
+  syncAvatarState();
+
+  s.onEvent = (ev) => {
+    if (s.aborted) return;
+    if (ev.type === 'items') {
+      s.items = ev.items || null;
+    } else if (ev.type === 'token') {
+      s.gotText = true;
+      s.pending += ev.content || '';
+      s.full += ev.content || '';
+      // Dispatch every complete sentence that is long enough to be worth a clip.
+      let cut;
+      while ((cut = sentenceEnd(s.pending)) !== -1) {
+        if (cut < SENTENCE_MIN_CHARS && cut === s.pending.length) break; // wait for more
+        dispatchSpeech(s, s.pending.slice(0, cut));
+        s.pending = s.pending.slice(cut);
+      }
+    } else if (ev.type === 'error') {
+      s.backendError = ev.content || 'stream error';
+    }
+    // 'text' snapshots are ignored; 'done' is handled after the stream resolves.
+  };
+
+  startFiller('THINKING');   // covers the wait before the first sentence lands
+  let res;
+  try {
+    res = await window.chikku.api.sendMessageStream(query, state.conversationId);
+  } catch (err) {
+    res = { success: false, error: err.message };
+  }
+  stopFiller();
+  hideLiveQuery();
+
+  if (s.aborted) { streamTurn = null; return true; }
+
+  // Nothing arrived — let the caller fall back to /chat/text.
+  if (!s.gotText) {
+    streamTurn = null;
+    runtime.suppressIdleOverlay = false;
+    if (s.backendError) log('warn', `Stream backend error: ${s.backendError}`);
+    if (res && !res.success) log('warn', `Stream unavailable: ${res.error || 'no tokens'}`);
+    return false;
+  }
+
+  // Speak whatever is left over as the final sentence.
+  if (s.pending.trim()) { dispatchSpeech(s, s.pending); s.pending = ''; }
+
+  // Wait for the queue to drain so the avatar and status stay correct.
+  while ((s.clips.length || s.pumping) && !s.aborted) await delay(80);
+
+  // Safety net: reveal anything speech never covered (aborted clip, mute, etc).
+  if (!s.aborted && s.revealed.length < s.full.length) {
+    revealChunk(s, s.full.slice(s.revealed.length));
+  }
+  if (s.items?.length && s.itemsSlot) {
+    s.itemsSlot.innerHTML = renderItemsHtml(s.items);
+    scrollChat();
+  }
+
+  updateConnectionStatus(true);
+  state.messageCount++;
+  await window.chikku.session.update(state.messageCount);
+
+  state.isSpeaking = false;
+  runtime.suppressIdleOverlay = false;
+  syncAvatarState();
+  streamTurn = null;
+  return true;
 }
 
 // ─── Chat UI helpers ──────────────────────────────────────────────────────────
@@ -616,17 +835,14 @@ function appendUserMessage(text) {
   scrollChat();
 }
 
-function appendBotMessage(text, items, options = {}) {
-  const row = document.createElement('div');
-  row.className = 'msg-row bot';
-
-  let itemsHtml = '';
-  if (items && items.length > 0) {
-    const rows = items.map((item) => {
-      const priceText = item.price
-        ? `${item.price.toLocaleString()} ${item.currency || 'VND'}`
-        : '';
-      return `
+/** Item cards appended under a reply. Shared by the blocking and stream paths. */
+function renderItemsHtml(items) {
+  if (!items || items.length === 0) return '';
+  const rows = items.map((item) => {
+    const priceText = item.price
+      ? `${item.price.toLocaleString()} ${item.currency || 'VND'}`
+      : '';
+    return `
       <div class="item-row">
         <div>
           <div class="item-name">${escHtml(item.name || '')}</div>
@@ -635,12 +851,16 @@ function appendBotMessage(text, items, options = {}) {
         </div>
         <div class="item-price">${escHtml(priceText)}</div>
       </div>`;
-    }).join('');
-    itemsHtml = `<div class="items-list">${rows}</div>`;
-  }
+  }).join('');
+  return `<div class="items-list">${rows}</div>`;
+}
+
+function appendBotMessage(text, items, options = {}) {
+  const row = document.createElement('div');
+  row.className = 'msg-row bot';
 
   const bubbleClass = options.isError ? 'bot-bubble error-bubble' : 'bot-bubble';
-  row.innerHTML = `<div class="${bubbleClass}">${renderMarkdown(text)}${itemsHtml}</div>`;
+  row.innerHTML = `<div class="${bubbleClass}">${renderMarkdown(text)}${renderItemsHtml(items)}</div>`;
   ui.chatDisplay.appendChild(row);
   scrollChat();
 }
@@ -656,15 +876,21 @@ function renderMarkdown(text) {
   const blocks = text.split(/\n{2,}/);
 
   return blocks.map((block) => {
+    // Streaming can leave a block of pure whitespace between paragraphs. Emit
+    // nothing for it — the list branches below match blank lines vacuously and
+    // would produce an empty <ul>/<ol>.
+    if (!block.trim()) return '';
+
     const lines = block.split('\n');
 
-    // Bullet list block
+    // Bullet list block. A block of only blank lines satisfies every() too, so
+    // require at least one real item — otherwise it emits an empty <ul>.
     if (lines.every((l) => /^\s*[-*]\s/.test(l) || l.trim() === '')) {
       const items = lines
         .filter((l) => /^\s*[-*]\s/.test(l))
         .map((l) => `<li>${inlineMarkdown(l.replace(/^\s*[-*]\s/, ''))}</li>`)
         .join('');
-      return `<ul>${items}</ul>`;
+      if (items) return `<ul>${items}</ul>`;
     }
 
     // Numbered list block
@@ -937,6 +1163,7 @@ async function speak(text, onStart) {
 
 /** Stop TTS immediately (barge-in, or when the user starts recording). */
 function stopSpeaking() {
+  abortStreamingTurn();       // stop the stream and drop queued sentences
   stopFiller();               // barge-in silences filler too
   stopClip();                 // kill playback in this process
   window.chikku.tts.stop();   // kill any in-flight synthesis in main
@@ -1246,6 +1473,10 @@ ui.idleOverlay?.addEventListener('click', () => {
 });
 
 // ─── Whisper events from main process ─────────────────────────────────────────
+
+// Registered once — preload adds a listener per call, so this must not go
+// inside the per-turn streaming code.
+window.chikku.on('chat:event', (ev) => { streamTurn?.onEvent(ev); });
 
 window.chikku.on('whisper:ready', () => {
   state.whisperReady = true;

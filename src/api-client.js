@@ -48,6 +48,69 @@ class APIClient {
     return res.data;
   }
 
+  /**
+   * Consume POST /chat/stream (Server-Sent Events).
+   *
+   * The backend emits, in order: one `items` event, then `token` events as the
+   * LLM produces them, periodic `text` snapshots, and finally `done`.
+   * `onEvent` is called once per parsed event.
+   *
+   * Deliberately not wrapped in sendMessageWithRetry: a stream that fails
+   * halfway has already delivered tokens, so replaying it would duplicate them.
+   * The caller falls back to /chat/text instead.
+   *
+   * @param {string} query
+   * @param {string|null} conversationId
+   * @param {(event: object) => void} onEvent
+   * @param {AbortSignal} [signal]
+   */
+  async streamMessage(query, conversationId, onEvent, signal) {
+    const start = Date.now();
+    const res = await this.http.post(
+      '/chat/stream',
+      { query, conversation_id: conversationId, top_k: null, rerank_k: null },
+      {
+        responseType: 'stream',
+        headers: { Accept: 'text/event-stream' },
+        // No timeout: a long answer streams for longer than API_TIMEOUT, and
+        // axios would abort mid-flight. Cancellation goes through `signal`.
+        timeout: 0,
+        signal,
+      },
+    );
+
+    return new Promise((resolve, reject) => {
+      let buf = '';
+
+      res.data.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        // SSE frames are separated by a blank line. A chunk may split a frame,
+        // so only complete frames are consumed and the remainder stays buffered.
+        let sep;
+        while ((sep = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          for (const line of frame.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload) continue;
+            try {
+              onEvent(JSON.parse(payload));
+            } catch (err) {
+              logger.warn(`SSE parse failed: ${err.message}`);
+            }
+          }
+        }
+      });
+
+      res.data.on('end', () => {
+        logger.info(`Stream finished in ${((Date.now() - start) / 1000).toFixed(2)}s`);
+        resolve();
+      });
+      res.data.on('error', reject);
+    });
+  }
+
   async sendMessageWithRetry(query, conversationId) {
     let lastErr;
     for (let i = 0; i < RETRY_ATTEMPTS; i++) {
