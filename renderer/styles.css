@@ -1677,11 +1677,16 @@ input, textarea {
   background: linear-gradient(180deg, rgba(5,7,13,0.78) 0%, rgba(5,7,13,0.38) 62%, transparent 100%);
 }
 
-/* The city photo is a landscape frame; cover-cropping it into 9:16 zooms its
-   centre strip to an unrecognisable smear. The avatar covers the screen anyway,
-   so this is also one fewer full-viewport composite layer under a live canvas. */
+/* The city photo is a 16:9 frame (2732x1536). Cover-cropping it into 9:16 shows
+   only about a third of its width, so it is effectively a 3x horizontal zoom —
+   but a skyline is made of vertical shapes, so a narrow slice still reads as a
+   city. Framed lower than landscape does (which favours the sky) to put the
+   buildings behind the avatar rather than empty cloud. */
 :root[data-orientation="portrait"] #page-voice::before {
-  display: none;
+  background-position: center 62%;
+  /* A touch softer than landscape: it is being upscaled, and blurring it also
+     separates it from the avatar standing in front of it. */
+  filter: brightness(0.55) saturate(1.05) blur(1.5px);
 }
 
 /* ---------- Avatar and chat share one cell ---------- */
