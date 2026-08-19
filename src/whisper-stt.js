@@ -57,26 +57,35 @@ const DEFAULT_WHISPER_PROMPT =
 const EXTRA_PROMPT_VARS = ['WHISPER_PROMPT_TA', 'WHISPER_PROMPT_HI', 'WHISPER_PROMPT_TE',
                            'WHISPER_PROMPT_KN', 'WHISPER_PROMPT_ML'];
 
-function buildPrompt() {
+function buildPrompt(lang) {
   const base = process.env.WHISPER_PROMPT || DEFAULT_WHISPER_PROMPT;
-  // A pinned single language only wants its own vocabulary.
-  if (LANGUAGE !== 'auto' && LANGUAGE !== 'en') {
-    const own = process.env[`WHISPER_PROMPT_${LANGUAGE.toUpperCase()}`];
+
+  // A known language wants ONLY its own vocabulary. Mixing scripts costs
+  // accuracy in both, and the English list is long enough to dominate.
+  if (lang && lang !== 'auto') {
+    if (lang === 'en') return base;
+    const own = process.env[`WHISPER_PROMPT_${lang.toUpperCase()}`];
     return own ? own.trim() : base;
   }
-  if (LANGUAGE !== 'auto') return base;
 
+  // Only 'auto' has to hedge: detection happens in the same pass that consumes
+  // the prompt, so there is no opportunity to choose one first.
   const extras = EXTRA_PROMPT_VARS
     .map((name) => (process.env[name] || '').trim())
     .filter(Boolean);
   return [base, ...extras].join(' ');
 }
 
-const WHISPER_PROMPT = buildPrompt();
-
 // whisper.cpp reports what it picked as:
 //   whisper_full_with_state: auto-detected language: ta (p = 0.98…)
 const DETECTED_LANG_RE = /auto-detected language:\s*([a-z]{2,3})/i;
+const DETECTED_PROB_RE = /auto-detected language:\s*[a-z]{2,3}\s*\(p\s*=\s*([0-9.]+)/i;
+
+// Set SAVE_RECORDINGS to a directory to keep every captured clip. Mis-recognition
+// is almost never reproducible from the transcript alone — the useful question is
+// what the microphone actually picked up, which needs the audio. Off by default:
+// a kiosk records the public, so retaining that has to be a deliberate choice.
+const SAVE_RECORDINGS_DIR = (process.env.SAVE_RECORDINGS || '').trim();
 
 // In a packaged build node_modules lives inside app.asar, where an executable
 // cannot be spawned. electron-builder's asarUnpack mirrors it to
@@ -155,20 +164,25 @@ class WhisperSTT {
    * it to answer in the same language, and the TTS voice is chosen from it.
    *
    * @param {Buffer} wavBuffer  16kHz mono PCM WAV bytes
+   * @param {string} [languageOverride] 'ta' / 'en' / 'auto'. The kiosk's language
+   *   switch sends this per turn. Naming the language is strictly better than
+   *   detecting it: detection can pick the wrong one — a Tamil utterance read as
+   *   English comes back phonetically transliterated into Latin letters, which
+   *   then fails every downstream stage — and it costs an extra pass.
    * @returns {Promise<{text: string, language: string}>}
    */
-  async transcribe(wavBuffer) {
+  async transcribe(wavBuffer, languageOverride) {
     const tmpWav = path.join(os.tmpdir(), `chikku_${Date.now()}.wav`);
     const tmpTxt = `${tmpWav}.txt`;   // whisper writes output here with -otxt
 
     try {
       fs.writeFileSync(tmpWav, wavBuffer);
 
-      const { language } = await this._runWhisper(tmpWav);
+      const { language } = await this._runWhisper(tmpWav, languageOverride);
 
-      if (!fs.existsSync(tmpTxt)) return { text: '', language };
-      const text = fs.readFileSync(tmpTxt, 'utf-8').trim();
+      const text = fs.existsSync(tmpTxt) ? fs.readFileSync(tmpTxt, 'utf-8').trim() : '';
       logger.info(`Whisper transcribed [${language}]: "${text}"`);
+      this._saveRecording(tmpWav, language, text);
       return { text, language };
     } finally {
       for (const f of [tmpWav, tmpTxt]) {
@@ -177,21 +191,49 @@ class WhisperSTT {
     }
   }
 
-  _runWhisper(wavPath) {
+  /**
+   * Keep a copy of a clip for diagnosis, with the transcript beside it.
+   * Never throws — a failure to save must not fail the turn it came from.
+   */
+  _saveRecording(wavPath, language, text) {
+    if (!SAVE_RECORDINGS_DIR) return;
+    try {
+      fs.mkdirSync(SAVE_RECORDINGS_DIR, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const base = path.join(SAVE_RECORDINGS_DIR, `${stamp}_${language}`);
+      fs.copyFileSync(wavPath, `${base}.wav`);
+      fs.writeFileSync(
+        `${base}.txt`,
+        `model: ${this.modelName}\nlanguage: ${language}\ntext: ${text}\n`,
+        'utf-8',
+      );
+      logger.info(`Saved recording: ${base}.wav`);
+    } catch (err) {
+      logger.warn(`Could not save recording: ${err.message}`);
+    }
+  }
+
+  _runWhisper(wavPath, languageOverride) {
     const modelFile = MODEL_FILES[this.modelName] || `ggml-${this.modelName}.bin`;
     const modelPath = path.join(WHISPER_DIR, 'models', modelFile);
+
+    // Per-turn override wins over WHISPER_LANG; an .en model can only ever be 'en'
+    // and asking it for anything else produces English nonsense, not an error.
+    const requested = (languageOverride || LANGUAGE || 'auto').trim().toLowerCase();
+    const lang = MODEL_IS_ENGLISH_ONLY ? 'en' : requested;
+    const prompt = buildPrompt(lang);
 
     const args = [
       '-m', modelPath,
       '-f', wavPath,
-      '-l', LANGUAGE,
-      '--prompt', WHISPER_PROMPT,
+      '-l', lang,
+      '--prompt', prompt,
       '-otxt',
       '--no-timestamps',
       '-ng',           // disable GPU — avoids Metal timeout on AMD Radeon
     ];
 
-    logger.info(`Whisper: ${WHISPER_BIN} -m ${modelFile} -l ${LANGUAGE}`);
+    logger.info(`Whisper: ${WHISPER_BIN} -m ${modelFile} -l ${lang}`);
 
     return new Promise((resolve, reject) => {
       execFile(WHISPER_BIN, args, { cwd: WHISPER_DIR }, (err, stdout, stderr) => {
@@ -203,9 +245,16 @@ class WhisperSTT {
         // requested language IS the answer. Under 'auto' it prints one; if that
         // line is missing (older build, silent clip) fall back to English rather
         // than reporting a language nothing was decoded in.
-        const detected = LANGUAGE === 'auto'
+        const detected = lang === 'auto'
           ? (DETECTED_LANG_RE.exec(stderr || '')?.[1] || 'en').toLowerCase()
-          : LANGUAGE;
+          : lang;
+        if (lang === 'auto') {
+          // Worth logging even when it looks right: a confident-but-wrong
+          // detection and an unsure one need different fixes, and the number is
+          // the only way to tell them apart after the fact.
+          const p = DETECTED_PROB_RE.exec(stderr || '')?.[1];
+          logger.info(`Whisper auto-detected: ${detected}${p ? ` (p=${p})` : ''}`);
+        }
         resolve({ language: detected });
       });
     });

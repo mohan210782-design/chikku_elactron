@@ -224,6 +224,18 @@ FULLSCREEN_MODE=false
 > - `small` — **recommended** (best accuracy/speed balance)
 > - `medium` — highest accuracy, slower on older hardware
 >
+> Measured on a Tamil clip (macOS, CPU, `-ng`), transcribing
+> *"என்ன சர்வீஸ் வைத்திருக்கிறாய்?"*:
+>
+> | model | pinned `-l ta` | `auto` | result |
+> |---|---|---|---|
+> | `small` | 4–6s | 8s | `என்ன சர்வீத் …` (one syllable off) |
+> | `medium` | 14s | 22s | `என்ன செர்வீஸ் …` (closer) |
+>
+> `medium` is measurably better on Tamil but 3x slower — too slow for a kiosk
+> turn. Prefer `small` with the language **pinned**; that combination was correct
+> on clean audio in every configuration tested.
+>
 > ⚠️ The `.en`-suffixed variants (`small.en`, …) are trained on English only and
 > **cannot** transcribe another language — they return plausible English nonsense
 > rather than an error, which is silent and hard to diagnose. Only use them on a
@@ -328,6 +340,43 @@ The kiosk takes a question in Tamil or English, and answers in whichever was
 spoken. Three things have to line up — a mismatch in any one of them fails
 *silently*, which is why each is called out here.
 
+### 0. The language switch (do this first)
+
+A pill in the top status bar cycles `AUTO → EN → தமிழ்`. Tapping it pins the
+speech recogniser to that language; the choice survives a restart.
+
+```env
+KIOSK_LANGUAGES=auto,en,ta     # cycle order; one entry hides the switch
+```
+
+**Pin the language if you can.** Auto-detection is the single largest source of
+Tamil failures, and it fails catastrophically rather than gracefully: when it
+picks English for a Tamil utterance, Whisper phonetically transliterates into
+Latin letters — *"enna service vaithirukirai"* comes back as
+*"unna enna mathirunsellam"* — and every stage after it is then working from
+nonsense. Naming the language removes that risk entirely, and is also faster
+because there is no detection pass (measured: 8s → 6s on `small`, 22s → 14s on
+`medium`).
+
+Pinning also lets the recogniser use only that language's vocabulary hint instead
+of a concatenated bilingual one, which is more accurate for both.
+
+Under `AUTO` the detected language and its confidence are logged
+(`Whisper auto-detected: ta (p=0.97)`) — a low number there means detection is
+the problem, not the model.
+
+### Minor mis-transcription is tolerated
+
+Getting a word slightly wrong is usually harmless, because the backend translates
+the question to English *before* retrieval:
+
+| transcribed | translated | result |
+|---|---|---|
+| `என்ன சேவைகள் வைத்திருக்கிறாய்?` | "What services do you have?" | 6 chunks, correct |
+| `என்ன சர்வீத் வைத்திருக்கிறாய்?` (wrong) | "What service do you have?" | 6 chunks, correct |
+
+So do not chase a perfect transcript. Chase the language being right.
+
 ### 1. A multilingual Whisper model
 
 ```env
@@ -382,17 +431,21 @@ macOS voices install under System Settings › Accessibility › Spoken Content 
 System Voice › Manage Voices. These paths only matter when edge-tts is
 unreachable — with internet, Edge TTS covers every language.
 
-### 3. Vocabulary hints in both scripts
+### 3. Vocabulary hints per script
 
 ```env
 WHISPER_PROMPT=Welcome to Chikku Robotics. … What is the S-Robot, WatchGuard6S …
 WHISPER_PROMPT_TA=வணக்கம். சிக்கு ரோபோட்டிக்ஸ் … S-Robot, WatchGuard6S …
 ```
 
-The prompt *biases* recognition toward the words it contains. Under
-`WHISPER_LANG=auto` there is no opportunity to choose one per language — detection
-happens in the same pass that consumes the prompt — so the lists are concatenated
-and bias both languages at once.
+The prompt *biases* recognition toward the words it contains. With the language
+pinned, only that language's list is used. Under `AUTO` there is no opportunity to
+choose one — detection happens in the same pass that consumes the prompt — so the
+lists are concatenated and bias both languages at once, which is weaker for each.
+
+⚠️ Do not put near-synonyms in the prompt. A list containing `சேவைகள்` made the
+recogniser return `சேவைகள்` for audio that clearly said `சர்வீஸ்` — the bias
+overrode what was actually spoken. List proper nouns, not general vocabulary.
 
 Whisper caps the prompt at ~224 tokens and truncates from the **front**, so the
 names that matter most go last. Tamil script costs roughly 3x the tokens of
@@ -441,7 +494,20 @@ new W().transcribe(fs.readFileSync('/tmp/ta.wav')).then(r=>console.log(r));
 ```
 
 If `language` comes back `en` with Latin text, the model is an `.en` variant or
-`WHISPER_LANG` is pinned.
+the language is pinned to English.
+
+### Capturing real audio for diagnosis
+
+Synthetic speech is much easier to recognise than a real voice in a room, so a
+problem that only shows up in person needs the actual clip:
+
+```env
+SAVE_RECORDINGS=/tmp/chikku-recordings
+```
+
+Every turn then writes `<timestamp>_<lang>.wav` plus a `.txt` naming the model,
+the language and the transcript. Off by default — a kiosk records the public, so
+keeping that has to be deliberate. Turn it off once diagnosed.
 
 ---
 
@@ -451,6 +517,11 @@ If `language` comes back `en` with Latin text, the model is an `.en` variant or
 ```bash
 npm run setup    # re-download and compile the model
 ```
+
+### Tamil recognised as the wrong words entirely (Latin letters in the output)
+Auto-detection picked English and transliterated phonetically. **Tap the language
+pill in the status bar to pin தமிழ்** — this is the fix, and it is also faster
+than detecting. Check the log for `Whisper auto-detected:` and its `p=` value.
 
 ### Tamil speech comes back as English words
 The model is an English-only variant, or the language is pinned. Both fail

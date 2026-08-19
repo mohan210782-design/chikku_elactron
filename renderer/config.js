@@ -17,6 +17,20 @@ window.CHIKKU_CONFIG = {
     country: 'India',
   },
   debug: true,
+  // Labels for the speech-language switch, keyed by ISO 639-1 code. A language
+  // is shown in its own script — a visitor looking for Tamil scans for "தமிழ்",
+  // not for "TA". The list of languages offered comes from the main process
+  // (KIOSK_LANGUAGES in .env); anything missing here falls back to its code.
+  languageLabels: {
+    auto: 'AUTO',
+    en: 'EN',
+    ta: 'தமிழ்',
+    hi: 'हिन्दी',
+    te: 'తెలుగు',
+    kn: 'ಕನ್ನಡ',
+    ml: 'മലയാളം',
+    vi: 'VI',
+  },
   avatar: {
     transitionMs: 400,
     // 'canvas' = WebGL chroma-key compositing (GPU green-screen removal)

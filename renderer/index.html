@@ -87,6 +87,16 @@
         </div>
 
         <div class="action-group">
+          <!-- Language switch. Hidden when only one language is configured. -->
+          <button id="btn-language" class="action-btn lang-btn" title="Speech language" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="#7dd3fc" stroke-width="1.4" opacity="0.6"/>
+              <path d="M3 12h18" stroke="#7dd3fc" stroke-width="1.3" opacity="0.6"/>
+              <path d="M12 3c2.6 3 2.6 15 0 18M12 3c-2.6 3-2.6 15 0 18" stroke="#7dd3fc" stroke-width="1.3" opacity="0.6"/>
+            </svg>
+            <span id="language-label">AUTO</span>
+          </button>
+
           <button id="btn-new-chat" class="action-btn new-chat-btn" title="New Chat" type="button">
             <svg viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="9" stroke="#c4b5fd" stroke-width="1.4" opacity="0.5"/>

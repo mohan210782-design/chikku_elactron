@@ -43,6 +43,14 @@ function welcomeText() {
   return `Hello! I'm ${BRANDING.assistantName},${where}. How can I help you today?`;
 }
 
+// Languages the on-screen switch offers, in cycle order. 'auto' lets Whisper
+// detect; naming a language pins the decoder, which is both more accurate and
+// faster (no detection pass). A single-entry list hides the switch entirely.
+const KIOSK_LANGUAGES = (process.env.KIOSK_LANGUAGES || 'auto,en,ta')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
 let mainWindow = null;
 
 const apiClient = new APIClient();
@@ -168,12 +176,14 @@ ipcMain.handle('tts:set-volume', (_event, volume) => {
 
 // ─── IPC: STT ────────────────────────────────────────────────────────────────
 
-ipcMain.handle('stt:transcribe', async (_event, audioArray) => {
+// `language` is the kiosk's language switch: 'ta' / 'en' pins the decoder,
+// 'auto' (or absent) lets Whisper detect.
+ipcMain.handle('stt:transcribe', async (_event, { audio, language } = {}) => {
   try {
-    const wavBuffer = Buffer.from(audioArray);
-    const { text, language } = await whisperSTT.transcribe(wavBuffer);
-    logger.info(`STT result [${language}]: "${text}"`);
-    return { success: true, text, language };
+    const wavBuffer = Buffer.from(audio);
+    const { text, language: detected } = await whisperSTT.transcribe(wavBuffer, language);
+    logger.info(`STT result [${detected}]: "${text}"`);
+    return { success: true, text, language: detected };
   } catch (err) {
     logger.error('STT error:', err.message);
     return { success: false, error: err.message };
@@ -282,6 +292,7 @@ ipcMain.handle('app:log', (_event, level, message) => {
 
 // Deployment wording lives in .env, which only the main process reads.
 ipcMain.handle('app:branding', () => ({
+  languages:       KIOSK_LANGUAGES,
   assistantName:   BRANDING.assistantName,
   welcomeText:     welcomeText(),
   backendName:     BRANDING.backendName,

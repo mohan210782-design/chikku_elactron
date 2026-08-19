@@ -23,9 +23,10 @@ contextBridge.exposeInMainWorld('chikku', {
   // Speech-to-text
   stt: {
     // audioArray: Uint8Array (WAV file bytes)
-    // Resolves { success, text, language } — `language` is what Whisper detected
-    // and drives both the backend request and the reply's voice.
-    transcribe: (audioArray) => ipcRenderer.invoke('stt:transcribe', audioArray),
+    // `language`: 'ta' / 'en' pins the decoder, 'auto' detects. Resolves
+    // { success, text, language } — the resolved language drives both the backend
+    // request and the reply's voice.
+    transcribe: (audio, language) => ipcRenderer.invoke('stt:transcribe', { audio, language }),
   },
 
   // Backend API

@@ -22,6 +22,12 @@ const state = {
   // resolved for a typed query. Drives the API request and the TTS voice, and
   // persists between turns so fillers and the mic stay on the last language used.
   language: 'en',
+  // What the on-screen switch is set to: a language code pins the speech
+  // recogniser to it, 'auto' lets Whisper detect. Pinning is not just a hint —
+  // detection can pick the wrong language, and a Tamil utterance decoded as
+  // English comes back transliterated into Latin letters, which then fails every
+  // stage after it. Naming the language removes that failure and the extra pass.
+  languageMode: 'auto',
   // audio capture
   audioContext: null,
   mediaStream: null,
@@ -60,6 +66,8 @@ const pages = {
 };
 
 const ui = {
+  btnLanguage:   document.getElementById('btn-language'),
+  languageLabel: document.getElementById('language-label'),
   loadingStatus: document.getElementById('loading-status'),
   loadingError:  document.getElementById('loading-error'),
   dingAudio:     document.getElementById('wakeword-ding'),
@@ -120,6 +128,8 @@ let BACKEND_NAME = 'the assistant server';
 // Language WELCOME_TEXT is written in — a site that sets a Tamil WELCOME_TEXT
 // must set WELCOME_LANGUAGE=ta too, or the greeting is read by the English voice.
 let WELCOME_LANGUAGE = 'en';
+// Languages the switch cycles through, from .env via the main process.
+let LANGUAGE_MODES = ['auto', 'en', 'ta'];
 
 async function loadBranding() {
   try {
@@ -127,9 +137,73 @@ async function loadBranding() {
     if (b?.welcomeText) WELCOME_TEXT = b.welcomeText;
     if (b?.backendName) BACKEND_NAME = b.backendName;
     if (b?.welcomeLanguage) WELCOME_LANGUAGE = b.welcomeLanguage;
+    if (b?.languages?.length) LANGUAGE_MODES = b.languages;
   } catch { /* keep the neutral defaults */ }
   state.language = WELCOME_LANGUAGE;
+  initLanguageSwitch();
 }
+
+// ─── Speech-language switch ───────────────────────────────────────────────────
+// Tapping cycles through LANGUAGE_MODES. The choice survives a restart: a kiosk
+// deployed where most visitors speak Tamil should not revert to AUTO every
+// morning, and staff should not have to re-set it.
+
+const LANGUAGE_MODE_KEY = 'chikku_language_mode';
+
+function languageLabel(mode) {
+  return (CONFIG.languageLabels || {})[mode] || mode.toUpperCase();
+}
+
+function initLanguageSwitch() {
+  // One language configured means there is nothing to switch between.
+  if (LANGUAGE_MODES.length < 2) {
+    ui.btnLanguage?.classList.add('hidden');
+    setLanguageMode(LANGUAGE_MODES[0] || 'auto', { persist: false });
+    return;
+  }
+
+  let stored = null;
+  try { stored = localStorage.getItem(LANGUAGE_MODE_KEY); } catch { /* ignore */ }
+  // A stored mode that is no longer offered must not strand the kiosk on it.
+  const initial = LANGUAGE_MODES.includes(stored) ? stored : LANGUAGE_MODES[0];
+  setLanguageMode(initial, { persist: false });
+}
+
+function setLanguageMode(mode, { persist = true } = {}) {
+  state.languageMode = mode;
+
+  if (ui.languageLabel) ui.languageLabel.textContent = languageLabel(mode);
+  ui.btnLanguage?.classList.toggle('pinned', mode !== 'auto');
+  if (ui.btnLanguage) {
+    ui.btnLanguage.title = mode === 'auto'
+      ? 'Speech language: detected automatically — tap to pin one'
+      : `Speech language: ${languageLabel(mode)} — tap to change`;
+  }
+
+  // A pinned language is also the language to speak in until a turn says
+  // otherwise, so fillers and the greeting voice follow the switch immediately.
+  if (mode !== 'auto') {
+    state.language = mode;
+    void loadFillers(mode);
+  }
+
+  if (persist) {
+    try { localStorage.setItem(LANGUAGE_MODE_KEY, mode); } catch { /* ignore */ }
+  }
+  log('info', `Language mode: ${mode}`);
+}
+
+function cycleLanguageMode() {
+  const i = LANGUAGE_MODES.indexOf(state.languageMode);
+  setLanguageMode(LANGUAGE_MODES[(i + 1) % LANGUAGE_MODES.length]);
+}
+
+ui.btnLanguage?.addEventListener('click', () => {
+  // Switching mid-turn would leave the reply half in one voice and half in
+  // another, so the tap is ignored while a turn is running.
+  if (state.isProcessing || state.isRecording) return;
+  cycleLanguageMode();
+});
 
 // ─── Page navigation ──────────────────────────────────────────────────────────
 
@@ -548,7 +622,7 @@ async function transcribeAndSend(wavUint8) {
   setStatus('thinking', '🔍 Transcribing speech…');
 
   startFiller('TRANSCRIBING');
-  const sttRes = await window.chikku.stt.transcribe(wavUint8);
+  const sttRes = await window.chikku.stt.transcribe(wavUint8, state.languageMode);
   stopFiller();
 
   if (!sttRes.success || !sttRes.text) {
@@ -1274,8 +1348,9 @@ ui.btnNewChat?.addEventListener('click', async () => {
     await window.chikku.session.save(state.conversationId, 0);
     ui.chatDisplay.innerHTML = '';
     appendBotMessage(WELCOME_TEXT);
-    // A fresh conversation drops the previous visitor's language too.
-    state.language = WELCOME_LANGUAGE;
+    // A fresh conversation drops the previous visitor's language — but not a
+    // language an operator pinned on the switch.
+    state.language = state.languageMode === 'auto' ? WELCOME_LANGUAGE : state.languageMode;
     setStatus('success', '✓ New conversation started');
   } else {
     setStatus('', 'Could not create new conversation');
@@ -1491,7 +1566,11 @@ async function submitTextPanel() {
   // Stop the mic first — otherwise it records the spoken answer.
   if (state.isRecording) await stopRecordingWithoutSubmit();
   stopSpeaking();
-  await handleQuery(text);
+  // A pinned language applies to typed text as well; under AUTO the backend
+  // infers it from the script, which is exact for the Indic languages.
+  await handleQuery(text, {
+    language: state.languageMode === 'auto' ? null : state.languageMode,
+  });
 }
 
 /** Tear the mic down and throw away the captured audio (typed query wins). */
