@@ -24,13 +24,25 @@ const PIPER_MODEL = path.join(TTS_DIR, 'en_US-lessac-high.onnx');
 // ISO 639-1, matching what Whisper reports and what the backend returns.
 const DEFAULT_VOICES = {
   en: 'en-IN-NeerjaExpressiveNeural',
-  ta: 'ta-IN-PallaviNeural',
   hi: 'hi-IN-SwaraNeural',
-  te: 'te-IN-ShrutiNeural',
-  kn: 'kn-IN-SapnaNeural',
+  ta: 'ta-IN-PallaviNeural',
+  bn: 'bn-IN-TanishaaNeural',
+  gu: 'gu-IN-DhwaniNeural',
   ml: 'ml-IN-SobhanaNeural',
+  kn: 'kn-IN-SapnaNeural',
+  te: 'te-IN-ShrutiNeural',
   vi: 'vi-VN-HoaiMyNeural',
+  // Punjabi (pa) is deliberately absent: Microsoft ships no pa-* neural voice.
+  // It stays a supported language — Whisper transcribes it and the backend
+  // answers in it — so the reply is shown as text and read by the offline
+  // fallback where one exists (espeak-ng on Linux). See SUPPORTED_LANGS.
 };
+
+// Languages the engine will accept, which is a wider set than the ones with a
+// neural voice. Keeping these separate matters: collapsing an unvoiced language
+// to English would hand Punjabi text to an English voice and mispronounce it,
+// which is worse than saying nothing.
+const SUPPORTED_LANGS = new Set([...Object.keys(DEFAULT_VOICES), 'pa']);
 
 /** Per-language voice override: TTS_VOICE for English, TTS_VOICE_TA for Tamil, … */
 function voiceFor(lang) {
@@ -38,13 +50,13 @@ function voiceFor(lang) {
   const override = code === 'en'
     ? process.env.TTS_VOICE
     : process.env[`TTS_VOICE_${code.toUpperCase()}`];
-  return (override && override.trim()) || DEFAULT_VOICES[code] || DEFAULT_VOICES.en;
+  return (override && override.trim()) || DEFAULT_VOICES[code] || null;
 }
 
-/** Reduce 'ta-IN' / 'TA' to a language we have a voice for, else English. */
+/** Reduce 'ta-IN' / 'TA' to a language we support, else English. */
 function normalizeLang(lang) {
   const base = String(lang || 'en').trim().toLowerCase().split(/[-_]/)[0];
-  return DEFAULT_VOICES[base] ? base : 'en';
+  return SUPPORTED_LANGS.has(base) ? base : 'en';
 }
 
 const EDGE_RATE = process.env.TTS_RATE || '-5%';
@@ -168,7 +180,8 @@ class TTSEngine {
 
     logger.info(`TTSEngine: platform=${PLATFORM} arch=${ARCH}`);
     logger.info(`TTSEngine: edge-tts binary = ${this._edgeBin || 'NOT FOUND — will use system TTS'}`);
-    logger.info(`TTSEngine: voices = ${Object.keys(DEFAULT_VOICES).map((l) => `${l}:${voiceFor(l)}`).join(', ')}`);
+    logger.info(`TTSEngine: voices = ${[...SUPPORTED_LANGS]
+      .map((l) => `${l}:${voiceFor(l) || 'NONE (system TTS only)'}`).join(', ')}`);
   }
 
   get enabled()      { return this._enabled; }
@@ -285,13 +298,16 @@ class TTSEngine {
     logger.info(`TTS synthesising [${code}]: "${clean.slice(0, 60)}…"`);
 
     let file = null;
-    // Edge TTS neural voices — best quality, needs internet
-    if (this._edgeBin) {
+    // Edge TTS neural voices — best quality, needs internet. Skipped entirely for
+    // a language with no voice (Punjabi), rather than sent to the wrong one.
+    if (this._edgeBin && voiceFor(code)) {
       try {
         file = await this._synthEdge(clean, code);
       } catch (err) {
         logger.warn(`Edge TTS failed (${err.message}), falling back to system TTS`);
       }
+    } else if (!voiceFor(code)) {
+      logger.warn(`No neural voice exists for '${code}' — using system TTS`);
     }
     if (!file) {
       try {
@@ -398,11 +414,14 @@ class TTSEngine {
       'Moira',                  // Irish neural, warm
       'Samantha',               // classic fallback
     ],
-    ta: ['Vani', 'Geeta'],
     hi: ['Lekha'],
-    te: ['Geeta'],
-    kn: ['Soumya'],
+    ta: ['Vani', 'Geeta'],
+    bn: ['Piya'],
+    gu: ['Kalpana'],
     ml: ['Veena'],
+    kn: ['Soumya'],
+    te: ['Geeta'],
+    pa: ['Gurdeep'],
     vi: ['Linh'],
   };
 
@@ -486,7 +505,10 @@ class TTSEngine {
 
   // espeak-ng voice names per language. Unlike `say`, espeak-ng ships every one
   // of these in its base data, so this always resolves.
-  ESPEAK_VOICES = { en: 'en-us', ta: 'ta', hi: 'hi', te: 'te', kn: 'kn', ml: 'ml', vi: 'vi' };
+  ESPEAK_VOICES = {
+    en: 'en-us', hi: 'hi', ta: 'ta', bn: 'bn', gu: 'gu',
+    ml: 'ml', kn: 'kn', te: 'te', pa: 'pa', vi: 'vi',
+  };
 
   /** Fallback: espeak-ng (robotic but always available on Pi) */
   async _synthEspeak(text, lang) {

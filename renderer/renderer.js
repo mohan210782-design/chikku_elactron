@@ -66,8 +66,9 @@ const pages = {
 };
 
 const ui = {
-  btnLanguage:   document.getElementById('btn-language'),
-  languageLabel: document.getElementById('language-label'),
+  btnLanguage:      document.getElementById('btn-language'),
+  languageLabel:    document.getElementById('language-label'),
+  languageDropdown: document.getElementById('language-dropdown'),
   loadingStatus: document.getElementById('loading-status'),
   loadingError:  document.getElementById('loading-error'),
   dingAudio:     document.getElementById('wakeword-ding'),
@@ -129,7 +130,7 @@ let BACKEND_NAME = 'the assistant server';
 // must set WELCOME_LANGUAGE=ta too, or the greeting is read by the English voice.
 let WELCOME_LANGUAGE = 'en';
 // Languages the switch cycles through, from .env via the main process.
-let LANGUAGE_MODES = ['auto', 'en', 'ta'];
+let LANGUAGE_MODES = ['en', 'hi', 'ta', 'bn', 'gu', 'ml', 'kn', 'te', 'pa', 'auto'];
 
 async function loadBranding() {
   try {
@@ -144,23 +145,31 @@ async function loadBranding() {
 }
 
 // ─── Speech-language switch ───────────────────────────────────────────────────
-// Tapping cycles through LANGUAGE_MODES. The choice survives a restart: a kiosk
-// deployed where most visitors speak Tamil should not revert to AUTO every
-// morning, and staff should not have to re-set it.
+// The pill shows the current language; tapping opens a picker listing every
+// language the kiosk is configured for. A picker rather than a cycle button
+// because a visitor must reach their own language in one tap — cycling past
+// eight others to find Punjabi is not something anyone will do.
+//
+// The choice survives a restart: a kiosk deployed where most visitors speak
+// Tamil should not revert to detection every morning.
 
 const LANGUAGE_MODE_KEY = 'chikku_language_mode';
 
-function languageLabel(mode) {
-  return (CONFIG.languageLabels || {})[mode] || mode.toUpperCase();
+function languageInfo(mode) {
+  const entry = (CONFIG.languageLabels || {})[mode];
+  if (!entry) return { native: mode.toUpperCase(), name: mode, voiced: true };
+  return { voiced: true, ...entry };
 }
 
 function initLanguageSwitch() {
-  // One language configured means there is nothing to switch between.
+  // One language configured means there is nothing to choose between.
   if (LANGUAGE_MODES.length < 2) {
     ui.btnLanguage?.classList.add('hidden');
     setLanguageMode(LANGUAGE_MODES[0] || 'auto', { persist: false });
     return;
   }
+
+  buildLanguageOptions();
 
   let stored = null;
   try { stored = localStorage.getItem(LANGUAGE_MODE_KEY); } catch { /* ignore */ }
@@ -169,19 +178,60 @@ function initLanguageSwitch() {
   setLanguageMode(initial, { persist: false });
 }
 
+/** Render one button per configured language. Built once, at startup. */
+function buildLanguageOptions() {
+  if (!ui.languageDropdown) return;
+  ui.languageDropdown.innerHTML = '';
+
+  for (const mode of LANGUAGE_MODES) {
+    const info = languageInfo(mode);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lang-option' + (info.voiced ? '' : ' mute-warn');
+    btn.dataset.mode = mode;
+    btn.setAttribute('role', 'option');
+    btn.innerHTML =
+      `<span class="lang-native"></span><span class="lang-sub"></span>`;
+    btn.querySelector('.lang-native').textContent = info.native;
+    btn.querySelector('.lang-sub').textContent = info.name;
+    if (!info.voiced) {
+      btn.title = `${info.name}: replies are shown as text — no voice is available`;
+    }
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setLanguageMode(mode);
+      closeLanguageDropdown();
+    });
+    ui.languageDropdown.appendChild(btn);
+  }
+
+  // Logged so a deployment can be checked from the log alone — a misspelt code in
+  // KIOSK_LANGUAGES otherwise shows up only as a button nobody can read.
+  log('info', `Language picker: ${LANGUAGE_MODES.map((m) => {
+    const i = languageInfo(m);
+    return `${m}=${i.native}${i.voiced ? '' : '(text only)'}`;
+  }).join(', ')}`);
+}
+
 function setLanguageMode(mode, { persist = true } = {}) {
   state.languageMode = mode;
+  const info = languageInfo(mode);
 
-  if (ui.languageLabel) ui.languageLabel.textContent = languageLabel(mode);
+  if (ui.languageLabel) ui.languageLabel.textContent = info.native;
   ui.btnLanguage?.classList.toggle('pinned', mode !== 'auto');
   if (ui.btnLanguage) {
     ui.btnLanguage.title = mode === 'auto'
-      ? 'Speech language: detected automatically — tap to pin one'
-      : `Speech language: ${languageLabel(mode)} — tap to change`;
+      ? 'Speech language: detected automatically — tap to pick one'
+      : `Speech language: ${info.name} — tap to change`;
   }
 
-  // A pinned language is also the language to speak in until a turn says
-  // otherwise, so fillers and the greeting voice follow the switch immediately.
+  // Mark the chosen option so the picker shows state when reopened.
+  ui.languageDropdown?.querySelectorAll('.lang-option').forEach((el) => {
+    el.classList.toggle('active', el.dataset.mode === mode);
+  });
+
+  // A chosen language is also the language to speak in until a turn says
+  // otherwise, so fillers and the voice follow the switch immediately.
   if (mode !== 'auto') {
     state.language = mode;
     void loadFillers(mode);
@@ -193,16 +243,29 @@ function setLanguageMode(mode, { persist = true } = {}) {
   log('info', `Language mode: ${mode}`);
 }
 
-function cycleLanguageMode() {
-  const i = LANGUAGE_MODES.indexOf(state.languageMode);
-  setLanguageMode(LANGUAGE_MODES[(i + 1) % LANGUAGE_MODES.length]);
+function openLanguageDropdown() {
+  collapseVolumeDropdown();          // never two panels open at once
+  ui.languageDropdown?.classList.add('visible');
 }
 
-ui.btnLanguage?.addEventListener('click', () => {
+function closeLanguageDropdown() {
+  ui.languageDropdown?.classList.remove('visible');
+}
+
+ui.btnLanguage?.addEventListener('click', (e) => {
+  e.stopPropagation();
   // Switching mid-turn would leave the reply half in one voice and half in
   // another, so the tap is ignored while a turn is running.
   if (state.isProcessing || state.isRecording) return;
-  cycleLanguageMode();
+  if (ui.languageDropdown?.classList.contains('visible')) closeLanguageDropdown();
+  else openLanguageDropdown();
+});
+
+// Tapping anywhere else dismisses the picker — a kiosk has no Escape key.
+document.addEventListener('click', (e) => {
+  if (!ui.languageDropdown?.classList.contains('visible')) return;
+  if (ui.btnLanguage?.contains(e.target) || ui.languageDropdown.contains(e.target)) return;
+  closeLanguageDropdown();
 });
 
 // ─── Page navigation ──────────────────────────────────────────────────────────
@@ -1478,6 +1541,7 @@ function applyVolume(vol) {
 
 function expandVolumeDropdown() {
   if (!ui.volumeDropdown) return;
+  closeLanguageDropdown();           // never two panels open at once
   ui.volumeDropdown.classList.add('visible');
   if (runtime.volumeCollapseTimer) clearTimeout(runtime.volumeCollapseTimer);
   runtime.volumeCollapseTimer = setTimeout(() => {

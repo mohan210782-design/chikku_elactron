@@ -46,7 +46,7 @@ function welcomeText() {
 // Languages the on-screen switch offers, in cycle order. 'auto' lets Whisper
 // detect; naming a language pins the decoder, which is both more accurate and
 // faster (no detection pass). A single-entry list hides the switch entirely.
-const KIOSK_LANGUAGES = (process.env.KIOSK_LANGUAGES || 'auto,en,ta')
+const KIOSK_LANGUAGES = (process.env.KIOSK_LANGUAGES || 'en,hi,ta,bn,gu,ml,kn,te,pa,auto')
   .split(',')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);

@@ -21,15 +21,22 @@ window.CHIKKU_CONFIG = {
   // is shown in its own script — a visitor looking for Tamil scans for "தமிழ்",
   // not for "TA". The list of languages offered comes from the main process
   // (KIOSK_LANGUAGES in .env); anything missing here falls back to its code.
+  // `native` is what a visitor scans for — they look for "தமிழ்", not "TA".
+  // `name` is the English name, shown underneath so staff can read the list too.
+  // `voiced: false` marks a language whose replies cannot be spoken aloud.
   languageLabels: {
-    auto: 'AUTO',
-    en: 'EN',
-    ta: 'தமிழ்',
-    hi: 'हिन्दी',
-    te: 'తెలుగు',
-    kn: 'ಕನ್ನಡ',
-    ml: 'മലയാളം',
-    vi: 'VI',
+    auto: { native: 'AUTO', name: 'Detect' },
+    en:   { native: 'English', name: 'English' },
+    hi:   { native: 'हिन्दी', name: 'Hindi' },
+    ta:   { native: 'தமிழ்', name: 'Tamil' },
+    bn:   { native: 'বাংলা', name: 'Bengali' },
+    gu:   { native: 'ગુજરાતી', name: 'Gujarati' },
+    ml:   { native: 'മലയാളം', name: 'Malayalam' },
+    kn:   { native: 'ಕನ್ನಡ', name: 'Kannada' },
+    te:   { native: 'తెలుగు', name: 'Telugu' },
+    // Microsoft ships no Punjabi neural voice, so replies are shown but not read.
+    pa:   { native: 'ਪੰਜਾਬੀ', name: 'Punjabi', voiced: false },
+    vi:   { native: 'Tiếng Việt', name: 'Vietnamese' },
   },
   avatar: {
     transitionMs: 400,

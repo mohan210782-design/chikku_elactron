@@ -340,17 +340,44 @@ The kiosk takes a question in Tamil or English, and answers in whichever was
 spoken. Three things have to line up — a mismatch in any one of them fails
 *silently*, which is why each is called out here.
 
-### 0. The language switch (do this first)
+### 0. The language picker (do this first)
 
-A pill in the top status bar cycles `AUTO → EN → தமிழ்`. Tapping it pins the
-speech recogniser to that language; the choice survives a restart.
+A pill in the top status bar shows the current language. Tapping it opens a grid
+of every configured language, each labelled in its own script — a visitor scans
+for **தமிழ்**, not for "TA". One tap selects; the choice survives a restart.
 
 ```env
-KIOSK_LANGUAGES=auto,en,ta     # cycle order; one entry hides the switch
+# Display order. The FIRST entry is the default a fresh kiosk starts on.
+KIOSK_LANGUAGES=en,hi,ta,bn,gu,ml,kn,te,pa,auto
 ```
 
-**Pin the language if you can.** Auto-detection is the single largest source of
-Tamil failures, and it fails catastrophically rather than gracefully: when it
+| code | language | speech in | reply spoken |
+|---|---|---|---|
+| `en` | English | ✅ | ✅ |
+| `hi` | हिन्दी Hindi | ✅ | ✅ |
+| `ta` | தமிழ் Tamil | ✅ | ✅ |
+| `bn` | বাংলা Bengali | ✅ | ✅ |
+| `gu` | ગુજરાતી Gujarati | ✅ | ✅ |
+| `ml` | മലയാളം Malayalam | ✅ | ✅ |
+| `kn` | ಕನ್ನಡ Kannada | ✅ | ✅ |
+| `te` | తెలుగు Telugu | ✅ | ✅ |
+| `pa` | ਪੰਜਾਬੀ Punjabi | ✅ | ⚠️ **text only** |
+| `auto` | detect per utterance | ✅ | follows what was detected |
+
+`auto` is listed **last** deliberately: it is the fallback, not the default. See
+below for why. A single-entry list hides the picker entirely.
+
+⚠️ **Punjabi has no neural voice.** Microsoft ships no `pa-*` voice, so there is
+nothing to configure — speech input and the on-screen reply work fully, but the
+answer is only read aloud where an offline voice happens to be installed
+(`espeak-ng -v pa` on Linux). The picker marks it *text only*. Pointing
+`TTS_VOICE_PA` at another language's voice would mispronounce it, not fix it.
+
+Every other language's voice was verified present in edge-tts and confirmed to
+synthesise real audio.
+
+**Pick a language rather than leaving AUTO.** Auto-detection is the single largest
+source of recognition failures, and it fails catastrophically rather than gracefully: when it
 picks English for a Tamil utterance, Whisper phonetically transliterates into
 Latin letters — *"enna service vaithirukirai"* comes back as
 *"unna enna mathirunsellam"* — and every stage after it is then working from
@@ -421,11 +448,14 @@ edge-tts --list-voices | grep ^ta-IN
 
 Offline fallbacks are weaker here, and deliberately fail rather than mispronounce:
 
-| Platform | Tamil fallback | If missing |
+| Platform | Fallback | If missing |
 |---|---|---|
-| Linux / Pi | Piper via `PIPER_MODEL_TA`, else `espeak-ng -v ta` | espeak-ng always works |
-| macOS | `say` with a Tamil voice (Vani / Geeta) | stays silent, logs how to install |
-| Windows | a `ta-*` System.Speech voice | stays silent, logs how to install |
+| Linux / Pi | Piper via `PIPER_MODEL_<LANG>`, else `espeak-ng -v <code>` | espeak-ng ships all ten |
+| macOS | `say` with a matching voice (Lekha, Vani, Piya, Kalpana, Veena, Soumya, Geeta, Gurdeep) | stays silent, logs how to install |
+| Windows | a System.Speech voice for that culture | stays silent, logs how to install |
+
+Only Lekha (Hindi) and Rishi (Indian English) are present on a stock macOS
+install, so the offline path on a Mac covers Hindi and English and nothing else.
 
 macOS voices install under System Settings › Accessibility › Spoken Content ›
 System Voice › Manage Voices. These paths only matter when edge-tts is
@@ -460,10 +490,19 @@ language cannot be detected. If you translate `WELCOME_TEXT`, set
 
 ### Filler speech
 
-The short lines that cover silent stages ("one moment…") are per language.
-Tamil defaults ship in `src/tts-engine.js`; override with `FILLER_TA_THINKING`
-etc. A language with neither defaults nor overrides gets **no** filler rather than
-English ones — silence is the lesser wrong.
+The short lines that cover silent stages ("one moment…") are per language. Only
+English and Tamil have built-in defaults (`src/tts-engine.js`); add others with
+`FILLER_<LANG>_<STAGE>`, pipe-separated:
+
+```env
+FILLER_HI_THINKING=एक पल…|देख रहा हूँ…
+FILLER_BN_THINKING=এক মুহূর্ত…
+```
+
+A language with neither defaults nor overrides gets **no** filler rather than
+English ones — silence is the lesser wrong. So the seven languages without
+defaults are simply quiet during the gaps, which is correct but worth knowing
+before someone reports it as a bug.
 
 English is warmed at startup; another language is warmed after the first turn that
 uses it, because synthesis in the main process is single-slot and warming mid-turn

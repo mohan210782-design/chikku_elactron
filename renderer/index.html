@@ -123,6 +123,10 @@
         </div>
       </div>
 
+      <!-- Language picker. Populated from KIOSK_LANGUAGES at startup: a visitor
+           should reach their language in one tap, not by cycling past eight. -->
+      <div id="language-dropdown" role="listbox" aria-label="Speech language"></div>
+
       <!-- Volume slider dropdown -->
       <div id="volume-slider-dropdown">
         <input id="volume-slider-input" type="range" min="0" max="100" value="80" orient="vertical" />
