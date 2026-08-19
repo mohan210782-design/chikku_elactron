@@ -131,6 +131,8 @@ let BACKEND_NAME = 'the assistant server';
 let WELCOME_LANGUAGE = 'en';
 // Languages the switch cycles through, from .env via the main process.
 let LANGUAGE_MODES = ['en', 'hi', 'ta', 'bn', 'gu', 'ml', 'kn', 'te', 'pa', 'auto'];
+// 'auto' | 'landscape' | 'portrait' — from DISPLAY_ORIENTATION in .env.
+let ORIENTATION_MODE = 'auto';
 
 async function loadBranding() {
   try {
@@ -139,9 +141,57 @@ async function loadBranding() {
     if (b?.backendName) BACKEND_NAME = b.backendName;
     if (b?.welcomeLanguage) WELCOME_LANGUAGE = b.welcomeLanguage;
     if (b?.languages?.length) LANGUAGE_MODES = b.languages;
+    if (b?.orientation) ORIENTATION_MODE = b.orientation;
   } catch { /* keep the neutral defaults */ }
   state.language = WELCOME_LANGUAGE;
   initLanguageSwitch();
+  // Must run before the voice page is shown and before initAvatarSurface(),
+  // which measures its container — the grid has to be in its final shape first.
+  initOrientation();
+}
+
+// ─── Display orientation ──────────────────────────────────────────────────────
+// The UI ships two layouts. Landscape puts the avatar beside the chat; portrait
+// runs the avatar full-bleed with the chat floating over its lower half.
+//
+// 'auto' is resolved to a concrete value HERE rather than left to
+// `@media (orientation: portrait)` in CSS, for two reasons: every portrait rule
+// would otherwise need a second selector, and a forced layout that contradicts
+// the window shape — the case that makes testing on a landscape dev machine
+// possible — cannot be expressed as a media query at all.
+
+/** Resolve the configured mode against the real window shape. */
+function resolveOrientation() {
+  if (ORIENTATION_MODE === 'portrait' || ORIENTATION_MODE === 'landscape') {
+    return ORIENTATION_MODE;
+  }
+  // Square counts as landscape: the side-by-side layout degrades more gracefully
+  // at 1:1 than the overlay one, which assumes real vertical room.
+  return window.innerWidth >= window.innerHeight ? 'landscape' : 'portrait';
+}
+
+/** Write the resolved orientation to <html>, which is what all the CSS keys off. */
+function applyOrientation() {
+  const resolved = resolveOrientation();
+  if (document.documentElement.dataset.orientation === resolved) return false;
+  document.documentElement.dataset.orientation = resolved;
+  log('info', `Orientation: ${resolved} (DISPLAY_ORIENTATION=${ORIENTATION_MODE})`);
+  return true;
+}
+
+function initOrientation() {
+  applyOrientation();
+
+  // Only 'auto' can change at runtime; a forced layout must survive a resize.
+  if (ORIENTATION_MODE !== 'auto') return;
+
+  let debounce = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(debounce);
+    // A drag-resize fires continuously and each flip relays the whole grid, so
+    // settle first. A real display rotation fires once and 150ms is invisible.
+    debounce = setTimeout(applyOrientation, 150);
+  });
 }
 
 // ─── Speech-language switch ───────────────────────────────────────────────────

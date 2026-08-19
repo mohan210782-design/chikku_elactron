@@ -550,12 +550,107 @@ keeping that has to be deliberate. Turn it off once diagnosed.
 
 ---
 
+## Display Orientation (portrait / vertical panels)
+
+The UI ships two layouts.
+
+| | Landscape | Portrait |
+|---|---|---|
+| arrangement | avatar left, chat right | avatar full-bleed, chat floats over its lower half |
+| status bar | one row | two rows (clock/weather drop below) |
+| built for | 1024×600 | any vertical panel — 1080×1920, 600×1024, 540×960 |
+
+```env
+DISPLAY_ORIENTATION=auto      # auto | landscape | portrait
+```
+
+- **`auto`** (default) — picks from the real window aspect ratio and re-picks on
+  resize. A display rotated at the OS level therefore needs no configuration.
+- **`landscape` / `portrait`** — forced, whatever shape the window is. Mainly for
+  testing: it lets a landscape dev machine render the portrait layout, which
+  `auto` would never choose. The app logs a warning when a forced orientation
+  contradicts `WINDOW_WIDTH`/`WINDOW_HEIGHT`.
+
+On a real kiosk leave it `auto` and set `WINDOW_WIDTH`/`WINDOW_HEIGHT` (or
+`FULLSCREEN_MODE=true`) to match the panel.
+
+### Why portrait suits the avatar
+
+The avatar videos are **1080×1920** — already 9:16. Portrait is the orientation
+the asset was cut for: on a 1080×1920 panel it renders 1:1 with no crop at all,
+where landscape downscales it to roughly a third of its height. Other ratios
+crop from the bottom (`object-position: center top`), so the face is never lost —
+and the chat card covers the legs regardless.
+
+### Testing it
+
+```bash
+# portrait, forced on whatever window — the quickest look
+DISPLAY_ORIENTATION=portrait WINDOW_WIDTH=600 WINDOW_HEIGHT=1024 npm run dev
+
+# 9:16, exactly matching the avatar asset
+DISPLAY_ORIENTATION=auto WINDOW_WIDTH=540 WINDOW_HEIGHT=960 npm run dev
+
+# landscape regression check
+npm run dev
+```
+
+The log line `Orientation: portrait (DISPLAY_ORIENTATION=auto)` confirms what was
+resolved and from what.
+
+Under `auto` you can also just **drag-resize the window** past square and watch it
+flip — that is a sufficient test of the rotated-display case.
+
+Test with a conversation on screen, not an empty chat: an empty chat hides most
+layout faults. Setting a long `WELCOME_TEXT` is the cheapest way to fill it.
+
+### Tuning the composition
+
+One number controls how the screen is divided:
+
+```css
+/* renderer/styles.css, in the PORTRAIT LAYOUT block */
+--chat-overlay-h: 46%;   /* share of the viewport the chat card claims */
+```
+
+If the avatar's head sits too high or low on a particular panel, turn that. The
+idle hint, the barge-in button and the avatar's bottom edge are all expressed
+relative to it, so they follow automatically.
+
+### How it is implemented
+
+`DISPLAY_ORIENTATION` → constant in `main.js` → the existing `app:branding` IPC
+payload → `initOrientation()` in `renderer.js`, which resolves `auto` and writes
+`data-orientation="portrait"|"landscape"` on `<html>`. All the CSS keys off that
+attribute.
+
+It is an attribute rather than `@media (orientation: portrait)` for two reasons: a
+forced layout contradicting the window shape cannot be expressed as a media query
+at all, and the stylesheet is ID-heavy — `:root[data-orientation]` carries the
+specificity to override rules like `#kiosk-status-bar` without `!important` or any
+dependence on source order.
+
+Every portrait declaration lives in one block at the end of `renderer/styles.css`.
+`grep data-orientation renderer/styles.css` is the complete inventory, which is
+what makes "landscape cannot regress" checkable by inspection.
+
+---
+
 ## Troubleshooting
 
 ### Whisper model not found / STT not working
 ```bash
 npm run setup    # re-download and compile the model
 ```
+
+### Layout looks wrong / squashed on a vertical screen
+The portrait layout was not selected. Check the log for the `Orientation:` line.
+```bash
+grep Orientation ~/Library/Logs/Chikku/main.log | tail -1
+```
+Under `auto` it follows the window's real aspect ratio, so a window that is still
+wider than tall stays landscape — set `WINDOW_WIDTH`/`WINDOW_HEIGHT` to the panel,
+or force it with `DISPLAY_ORIENTATION=portrait`.
 
 ### Tamil recognised as the wrong words entirely (Latin letters in the output)
 Auto-detection picked English and transliterated phonetically. **Tap the language
@@ -687,5 +782,6 @@ Output goes to the `dist/` folder.
 | Build Linux app | `npm run build:linux` | — |
 | Log file location | `~/Library/Logs/Chikku/` | `%APPDATA%\Chikku\logs\` |
 | List Tamil TTS voices | `edge-tts --list-voices \| grep ^ta-IN` | same |
+| Preview portrait layout | `DISPLAY_ORIENTATION=portrait WINDOW_WIDTH=600 WINDOW_HEIGHT=1024 npm run dev` | same |
 
 tewt

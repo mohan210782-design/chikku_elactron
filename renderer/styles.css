@@ -61,6 +61,24 @@
   --kiosk-safe-bottom:          32px;
   --kiosk-touch-target-min:     56px;
 
+  /* ── Layout geometry ──────────────────────────────────────────────────────
+     The values that differ between the landscape and portrait layouts. These
+     are overridden as a set by :root[data-orientation="portrait"] near the end
+     of this file, so the two layouts cannot drift apart the way they would if
+     each rule were re-declared. Defaults here ARE the landscape layout. */
+  --page-pad-x:                 20px;   /* #page-voice side padding */
+  --layout-gap:                 20px;   /* page column gap + grid gap */
+  --grid-cols:                  0.82fr 1.18fr;   /* avatar | chat */
+  --grid-rows:                  1fr;
+  /* Dropdowns hang off the bottom of the status bar. Derived rather than the
+     magic 52px it used to be, so a taller wrapped bar moves them with it. */
+  --dropdown-top:               calc(var(--kiosk-status-bar-height) + 4px);
+  /* Height cap for the chat card when it floats over the avatar. `none` in
+     landscape, where the chat is a real column and not an overlay at all. */
+  --chat-overlay-h:             none;
+  /* City backdrop focal point — a landscape crop wants the skyline high. */
+  --page-bg-focus:              center 30%;
+
   /* Font */
   --kiosk-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --kiosk-font-size-base:       18px;
@@ -151,11 +169,13 @@ input, textarea {
   flex-direction: column;
   position: fixed;
   inset: 0;
-  padding: 0 20px 0 20px;
-  gap: 20px;
+  padding: 0 var(--page-pad-x);
+  gap: var(--layout-gap);
+  /* Percentage-sized so the wash scales with the viewport instead of being
+     pinned to the 1024x600 panel these numbers were originally measured on. */
   background:
-    radial-gradient(1200px 600px at 15% 0%, rgba(60,50,120,0.18), transparent 60%),
-    radial-gradient(1000px 500px at 85% 100%, rgba(30,90,140,0.15), transparent 60%),
+    radial-gradient(120% 100% at 15% 0%, rgba(60,50,120,0.18), transparent 60%),
+    radial-gradient(100% 84% at 85% 100%, rgba(30,90,140,0.15), transparent 60%),
     var(--bg-void);
   overflow: hidden;
 }
@@ -166,7 +186,7 @@ input, textarea {
   position: absolute;
   inset: 0;
   z-index: 0;
-  background: url('assets/city-bg.png') center 30% / cover no-repeat;
+  background: url('assets/city-bg.png') var(--page-bg-focus) / cover no-repeat;
   filter: brightness(0.62) saturate(1.05);
   pointer-events: none;
 }
@@ -505,7 +525,7 @@ input, textarea {
    under the pill like the volume dropdown, and sharing its show/hide treatment. */
 #language-dropdown {
   position: absolute;
-  top: 52px;
+  top: var(--dropdown-top);
   right: 8px;
   display: grid;
   grid-template-columns: repeat(2, minmax(110px, 1fr));
@@ -567,7 +587,7 @@ input, textarea {
 
 #volume-slider-dropdown {
   position: absolute;
-  top: 52px;
+  top: var(--dropdown-top);
   right: 8px;
   width: 36px;
   height: 120px;
@@ -664,8 +684,9 @@ input, textarea {
 .main-grid {
   flex: 1 1 0%;
   display: grid;
-  grid-template-columns: 0.82fr 1.18fr;
-  gap: 20px;
+  grid-template-columns: var(--grid-cols);
+  grid-template-rows: var(--grid-rows);
+  gap: var(--layout-gap);
   min-height: 0;
   height: 100%;
   overflow: hidden;
@@ -1601,15 +1622,251 @@ input, textarea {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════
+   PORTRAIT LAYOUT
+   For vertically mounted panels. Selected by DISPLAY_ORIENTATION in .env, which
+   the renderer resolves to data-orientation on <html> (see initOrientation in
+   renderer.js).
+
+   An attribute rather than @media (orientation: portrait) for two reasons: a
+   forced layout that contradicts the window shape cannot be expressed as a media
+   query at all (and that is what makes testing on a landscape dev machine
+   possible), and this file is ID-heavy — :root[data-orientation] adds the
+   specificity needed to beat rules like #kiosk-status-bar without !important or
+   any dependence on source order.
+
+   The arrangement inverts: the avatar fills the viewport and the chat floats over
+   its lower portion. The avatar videos are 1080x1920 — already 9:16 — so this is
+   the orientation the asset was actually cut for; landscape downscales it to
+   roughly a third of its height.
+
+   Every portrait declaration lives in this one block. `grep data-orientation`
+   is therefore the complete inventory of the feature, and landscape provably
+   cannot regress from anything below this banner.
+
+   Sizes are proportional so one set of rules holds at 9:16 (1080x1920) and at
+   the much shorter 600x1024.
+   ═══════════════════════════════════════════════════════════════════════════════ */
+:root[data-orientation="portrait"] {
+  --grid-cols: 1fr;
+  --grid-rows: 1fr;
+  /* The avatar goes edge to edge, so the page frame gives up its padding. */
+  --page-pad-x: 0px;
+  --layout-gap: 0px;
+  /* Share of the viewport the chat card claims. THIS IS THE COMPOSITION DIAL:
+     if the avatar's head sits too high or low for a given panel, turn this. */
+  --chat-overlay-h: 46%;
+  --chat-overlay-min-h: 300px;
+  --chat-pad-x: 14px;
+  /* The bar wraps to two rows below, so the dropdowns must hang lower. */
+  --kiosk-status-bar-height: 84px;
+}
+
+/* ---------- Frame ---------- */
+/* The status bar leaves the flow so the avatar can occupy the full height, and
+   gains a scrim because its white text now sits on the avatar's face. */
+:root[data-orientation="portrait"] #kiosk-status-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  gap: 8px;
+  padding: 6px var(--chat-pad-x) 10px;
+  background: linear-gradient(180deg, rgba(5,7,13,0.78) 0%, rgba(5,7,13,0.38) 62%, transparent 100%);
+}
+
+/* The city photo is a landscape frame; cover-cropping it into 9:16 zooms its
+   centre strip to an unrecognisable smear. The avatar covers the screen anyway,
+   so this is also one fewer full-viewport composite layer under a live canvas. */
+:root[data-orientation="portrait"] #page-voice::before {
+  display: none;
+}
+
+/* ---------- Avatar and chat share one cell ---------- */
+/* Stacked inside the single grid cell rather than pulling .chat-column out of
+   flow: that keeps #kiosk-avatar-layer as the containing block for the canvas and
+   the idle overlay, and keeps .chat-column's internal flex chain — which is what
+   pins #action-row to the bottom — completely untouched. */
+:root[data-orientation="portrait"] #kiosk-avatar-layer,
+:root[data-orientation="portrait"] .chat-column {
+  grid-area: 1 / 1;
+}
+
+:root[data-orientation="portrait"] #kiosk-avatar-layer {
+  border-radius: 0;
+  overflow: hidden;
+  /* Contains #kiosk-idle-overlay's z-index:5. Without a stacking context here it
+     competes inside .main-grid's context and paints OVER the chat card. */
+  isolation: isolate;
+}
+
+/* Source is 1080x1920, so a full reset of the landscape positioning (which
+   bottom-anchors a height:100%/width:auto canvas) is what is wanted here.
+   Top-anchored: any vertical overflow crops the legs, which the card covers
+   regardless. Bottom-anchoring would crop the face. */
+:root[data-orientation="portrait"] #kiosk-avatar-layer canvas.avatar-canvas {
+  inset: 0;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+}
+:root[data-orientation="portrait"] #kiosk-avatar-layer video.avatar-video-src.is-active {
+  object-fit: cover;
+  object-position: center top;
+}
+
+/* ---------- Chat card ---------- */
+/* The height is DEFINITE, not content-driven with a max-height. #kiosk-chat-layer
+   has overflow:hidden and gets its scrollable height from this box via flex:1 +
+   min-height:0 — a content-sized parent breaks that chain and long conversations
+   would clip silently instead of scrolling. max() keeps it a definite length. */
+:root[data-orientation="portrait"] .chat-column {
+  align-self: end;
+  height: max(var(--chat-overlay-min-h), var(--chat-overlay-h));
+  padding: 0 var(--chat-pad-x) calc(var(--kiosk-safe-bottom) + var(--safe-bottom));
+  gap: 10px;
+  z-index: 3;
+  /* The column spans the full cell width; only its children are really there.
+     Without this the padding would swallow taps meant for the avatar, which
+     starts a conversation when tapped. */
+  pointer-events: none;
+}
+:root[data-orientation="portrait"] #kiosk-chat-layer,
+:root[data-orientation="portrait"] #action-row {
+  pointer-events: auto;
+}
+
+/* Scrim fading up into the avatar, so text stays readable over a moving video. */
+:root[data-orientation="portrait"] .chat-column::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  top: -18%;
+  background: linear-gradient(180deg, transparent 0%, rgba(5,7,13,0.55) 45%, rgba(5,7,13,0.82) 100%);
+  pointer-events: none;
+  z-index: -1;
+}
+
+:root[data-orientation="portrait"] #kiosk-chat-layer {
+  border-radius: 26px;
+  padding: 12px 14px;
+  /* chat-bg.jpg fights the avatar behind it; a flat gradient reads as glass. */
+  background: linear-gradient(180deg, rgba(10,14,39,0.62) 0%, rgba(8,11,20,0.84) 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+/* Decoration rings were sized for a tall landscape card. */
+:root[data-orientation="portrait"] .chat-decoration {
+  display: none;
+}
+/* The avatar is right there identifying the speaker, so the header is redundant
+   and the card's height is now capped. */
+:root[data-orientation="portrait"] .chat-header {
+  display: none;
+}
+:root[data-orientation="portrait"] .bot-bubble,
+:root[data-orientation="portrait"] .user-bubble {
+  max-width: 92%;
+}
+
+/* ---------- Overlays with landscape-baked offsets ---------- */
+/* Both of these are positioned against a box that used to be a short column and
+   is now the whole screen, so both need re-anchoring to the card's top edge. */
+:root[data-orientation="portrait"] #kiosk-idle-overlay {
+  left: var(--chat-pad-x);
+  right: var(--chat-pad-x);
+  /* % resolves against the avatar layer, whose height equals the grid area, so
+     this tracks the card exactly. */
+  bottom: calc(max(var(--chat-overlay-min-h), var(--chat-overlay-h)) + 14px);
+  border-radius: 22px;
+}
+
+/* Was left:40px / top:50% — the avatar's torso, half behind the card. `top` must
+   be reset explicitly or setting `bottom` on a fixed element leaves it stretched. */
+:root[data-orientation="portrait"] #kiosk-barge-in {
+  left: 50%;
+  right: auto;
+  top: auto;
+  bottom: calc(max(var(--chat-overlay-min-h), var(--chat-overlay-h)) + 86px);
+  transform: translateX(-50%);
+}
+
+/* Dropdowns anchor to the bar's real height, so they stay correct even if it
+   wraps to a third row on an unusually long weather string. */
+:root[data-orientation="portrait"] #language-dropdown,
+:root[data-orientation="portrait"] #volume-slider-dropdown {
+  top: calc(100% + 6px);
+}
+:root[data-orientation="portrait"] #language-dropdown {
+  max-width: calc(100vw - 2 * var(--chat-pad-x));
+}
+
+/* Cheap guards: neither has a max-width today, and both centre in the viewport. */
+:root[data-orientation="portrait"] #kiosk-text-input { max-height: 72%; }
+:root[data-orientation="portrait"] .error-overlay-content,
+:root[data-orientation="portrait"] .exit-dialog-content {
+  max-width: calc(100vw - 40px);
+}
+
+/* ---------- Narrow panels ---------- */
+/* At 600px the bar needs ~810px for brand + clock + weather + pill + 4 buttons.
+   Shed content rather than wrap: wrapping is what puts the dropdowns on the wrong
+   row. Above ~760px nothing is dropped, so 1080- and 1200-wide panels keep the
+   full bar — that is the "fluid across sizes" behaviour, from one breakpoint. */
+@media (max-width: 760px) {
+  :root[data-orientation="portrait"] .brand-text { display: none; }
+  :root[data-orientation="portrait"] .brand-logo { width: 34px; height: 34px; }
+  :root[data-orientation="portrait"] #status-connection-text { display: none; }
+  :root[data-orientation="portrait"] .weather-desc,
+  :root[data-orientation="portrait"] .weather-loc { display: none; }
+  :root[data-orientation="portrait"] .clock { font-size: 22px; }
+  :root[data-orientation="portrait"] .topbar-center-inner { padding: 4px 12px; gap: 12px; }
+  :root[data-orientation="portrait"] .action-btn { width: 34px; height: 34px; }
+  :root[data-orientation="portrait"] .action-group { gap: 4px; }
+  :root[data-orientation="portrait"] .status-pill { padding: 7px 10px; }
+  /* Clock + weather to their own row once the actions no longer leave room. */
+  :root[data-orientation="portrait"] .topbar-center {
+    order: 3;
+    width: 100%;
+    flex: 1 1 100%;
+    justify-content: center;
+  }
+}
+
+/* ---------- Touch targets ---------- */
+/* --kiosk-touch-target-min has been declared since the first version and never
+   honoured. A vertical kiosk is reached up to rather than leaned over, so this is
+   where it starts to matter. */
+:root[data-orientation="portrait"] #action-row {
+  min-height: max(64px, var(--kiosk-touch-target-min));
+  border-radius: var(--radius-md);
+  padding: 8px 12px 8px 16px;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════════
    RESPONSIVE
    ═══════════════════════════════════════════════════════════════════════════════ */
+/* Scoped to landscape. This block predates the portrait layout and was written
+   for a narrow *landscape* window; unscoped it also fires at 600px-wide portrait,
+   where every declaration fights the rules above — and its `min-height: 260px`
+   avatar plus untouched `height: 100%` is exactly why the old narrow mode
+   overflowed. */
 @media (max-width: 900px) {
-  .main-grid { grid-template-columns: 1fr; }
-  #kiosk-avatar-layer { min-height: 260px; }
-  #kiosk-status-bar { flex-wrap: wrap; row-gap: 10px; }
-  .topbar-center { order: 3; width: 100%; justify-content: flex-start; }
-  .bot-bubble, .user-bubble { font-size: 13.5px; max-width: 90%; }
-  #action-row { border-radius: var(--radius-md); padding: 8px 10px; }
+  :root[data-orientation="landscape"] .main-grid { grid-template-columns: 1fr; }
+  :root[data-orientation="landscape"] #kiosk-avatar-layer { min-height: 260px; }
+  :root[data-orientation="landscape"] #kiosk-status-bar { flex-wrap: wrap; row-gap: 10px; }
+  :root[data-orientation="landscape"] .topbar-center { order: 3; width: 100%; justify-content: flex-start; }
+  :root[data-orientation="landscape"] .bot-bubble,
+  :root[data-orientation="landscape"] .user-bubble { font-size: 13.5px; max-width: 90%; }
+  :root[data-orientation="landscape"] #action-row { border-radius: var(--radius-md); padding: 8px 10px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

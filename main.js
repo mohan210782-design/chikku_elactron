@@ -51,6 +51,24 @@ const KIOSK_LANGUAGES = (process.env.KIOSK_LANGUAGES || 'en,hi,ta,bn,gu,ml,kn,te
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
 
+// Which layout the renderer uses. The UI ships two: the original landscape
+// arrangement (avatar beside the chat) and a portrait one for vertically mounted
+// panels (avatar full-bleed, chat floating over its lower half).
+//
+//   auto      — resolved in the renderer from the real window aspect ratio, and
+//               re-resolved on resize, so a rotated screen just works
+//   landscape — forced, whatever shape the window is
+//   portrait  — forced, whatever shape the window is
+//
+// Forcing matters for testing: a dev machine can run the portrait layout in a
+// landscape-shaped window, which 'auto' would never choose.
+const DISPLAY_ORIENTATION = (() => {
+  const raw = (process.env.DISPLAY_ORIENTATION || 'auto').trim().toLowerCase();
+  if (['auto', 'landscape', 'portrait'].includes(raw)) return raw;
+  logger.warn(`Unknown DISPLAY_ORIENTATION="${raw}" — falling back to 'auto'`);
+  return 'auto';
+})();
+
 let mainWindow = null;
 
 const apiClient = new APIClient();
@@ -64,6 +82,19 @@ function createWindow() {
   const width = parseInt(process.env.WINDOW_WIDTH || '1024');
   const height = parseInt(process.env.WINDOW_HEIGHT || '600');
   const fullscreen = process.env.FULLSCREEN_MODE === 'true';
+
+  // Legal on a rotated display, where the OS reports the panel already turned —
+  // but far more often it means only half of .env got updated.
+  if (DISPLAY_ORIENTATION !== 'auto' && !fullscreen) {
+    const windowIs = width >= height ? 'landscape' : 'portrait';
+    if (windowIs !== DISPLAY_ORIENTATION) {
+      logger.warn(
+        `DISPLAY_ORIENTATION=${DISPLAY_ORIENTATION} but WINDOW_WIDTH/HEIGHT ` +
+        `(${width}x${height}) is ${windowIs}. The ${DISPLAY_ORIENTATION} layout ` +
+        `will render into a ${windowIs} window — intended only for testing.`
+      );
+    }
+  }
 
   mainWindow = new BrowserWindow({
     width,
@@ -293,6 +324,7 @@ ipcMain.handle('app:log', (_event, level, message) => {
 // Deployment wording lives in .env, which only the main process reads.
 ipcMain.handle('app:branding', () => ({
   languages:       KIOSK_LANGUAGES,
+  orientation:     DISPLAY_ORIENTATION,
   assistantName:   BRANDING.assistantName,
   welcomeText:     welcomeText(),
   backendName:     BRANDING.backendName,
