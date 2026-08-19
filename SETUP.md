@@ -8,8 +8,13 @@
 
 A voice-enabled hotel chatbot desktop application. It:
 - Records voice via microphone → transcribes with Whisper (offline, runs locally)
+- Detects which language was spoken (Tamil or English) and tells the backend
 - Sends text to a backend API (saigonbot server)
-- Reads back the response using Text-to-Speech (Edge-TTS neural voice)
+- Reads back the response using Text-to-Speech (Edge-TTS neural voice), in a
+  voice matching the answer's language
+
+See [Multilingual (Tamil) Support](#multilingual-tamil-support) for what has to be
+configured for the Tamil path to work.
 
 ---
 
@@ -190,11 +195,19 @@ API_RETRY_ATTEMPTS=3                   # auto-retry on failure
 API_RETRY_DELAY=2                      # seconds between retries
 
 # --- Text-to-Speech ---
+# One voice speaks one language: TTS_VOICE is English, TTS_VOICE_<LANG> the rest.
 TTS_VOICE=en-IN-NeerjaExpressiveNeural # Microsoft Edge neural voice
 TTS_RATE=-5%                           # speech speed (-50% slower, +50% faster)
+TTS_VOICE_TA=ta-IN-PallaviNeural       # Tamil (or ta-IN-ValluvarNeural)
+TTS_RATE_TA=+0%                        # Indic voices are already slow
 
 # --- Speech-to-Text ---
-WHISPER_MODEL=small.en                 # tiny.en | base.en | small.en | medium.en
+# Multilingual weights. The `.en` variants CANNOT decode any other language.
+WHISPER_MODEL=small                    # tiny | base | small | medium
+WHISPER_LANG=auto                      # auto-detect per utterance | en | ta
+
+# --- Branding ---
+WELCOME_LANGUAGE=en                    # language WELCOME_TEXT is written in
 
 # --- Window ---
 WINDOW_WIDTH=1024
@@ -206,10 +219,15 @@ FULLSCREEN_MODE=false
 ```
 
 > **WHISPER_MODEL sizes** (accuracy vs speed tradeoff):
-> - `tiny.en` — fastest, lower accuracy
-> - `base.en` — good balance for fast machines
-> - `small.en` — **recommended** (best accuracy/speed balance)
-> - `medium.en` — highest accuracy, slower on older hardware
+> - `tiny` — fastest, lower accuracy
+> - `base` — good balance for fast machines
+> - `small` — **recommended** (best accuracy/speed balance)
+> - `medium` — highest accuracy, slower on older hardware
+>
+> ⚠️ The `.en`-suffixed variants (`small.en`, …) are trained on English only and
+> **cannot** transcribe another language — they return plausible English nonsense
+> rather than an error, which is silent and hard to diagnose. Only use them on a
+> site that is certain to be English-only, and set `WHISPER_LANG=en` to match.
 
 ---
 
@@ -289,14 +307,141 @@ Microphone
     ↓
 [Renderer] Web Audio API → 16kHz mono WAV
     ↓ IPC: stt:transcribe
-[Main] Whisper CLI → transcribed text
-    ↓ IPC: api:send-message
+[Main] Whisper CLI (-l auto) → { text, language }
+    ↓ IPC: api:send-message-stream  { query, conversationId, language }
 [Main] Axios → saigonbot API
-    ↓ IPC: response
+    ↓ SSE: language → items → token… → done
 [Renderer] Show chat message
-    ↓ IPC: tts:speak
-[Main] Edge-TTS / say → audio playback
+    ↓ IPC: tts:speak  { text, language }
+[Main] Edge-TTS voice for that language → audio playback
 ```
+
+`language` is threaded through every stage because each one needs it: the backend
+translates the question for retrieval and answers back in the same language, and
+the TTS voice must match the answer or it mispronounces rather than fails.
+
+---
+
+## Multilingual (Tamil) Support
+
+The kiosk takes a question in Tamil or English, and answers in whichever was
+spoken. Three things have to line up — a mismatch in any one of them fails
+*silently*, which is why each is called out here.
+
+### 1. A multilingual Whisper model
+
+```env
+WHISPER_MODEL=small     # NOT small.en
+WHISPER_LANG=auto
+```
+
+The `.en` models are trained on an English-only subset and cannot decode another
+language. They do not error — they emit plausible English. Asking
+*"சிக்கு ரோபோட்டிக்ஸ் நிறுவனத்தின் தயாரிப்புகள் என்ன?"* under `small.en` with
+`-l en` transcribes as *"Who is the founder of S-Robot, or the Chi-Robot?"* —
+words lifted from the prompt, with nothing to indicate anything went wrong.
+
+`WHISPER_LANG=auto` makes whisper.cpp detect per utterance. Pinning `en` forces
+English decoding even with multilingual weights, producing the same failure.
+
+The app logs an error at startup if these two contradict each other.
+
+After changing the model, download it:
+
+```bash
+npm run setup           # reads WHISPER_MODEL from .env
+```
+
+### 2. A voice per language
+
+```env
+TTS_VOICE=en-IN-NeerjaExpressiveNeural
+TTS_VOICE_TA=ta-IN-PallaviNeural
+TTS_RATE_TA=+0%
+```
+
+An Edge neural voice speaks exactly one language. Tamil text sent to the English
+voice is read as mispronounced Latin phonemes — again, no error. The voice is
+selected per utterance from the language of the answer.
+
+List what is available:
+
+```bash
+edge-tts --list-voices | grep ^ta-IN
+```
+
+Offline fallbacks are weaker here, and deliberately fail rather than mispronounce:
+
+| Platform | Tamil fallback | If missing |
+|---|---|---|
+| Linux / Pi | Piper via `PIPER_MODEL_TA`, else `espeak-ng -v ta` | espeak-ng always works |
+| macOS | `say` with a Tamil voice (Vani / Geeta) | stays silent, logs how to install |
+| Windows | a `ta-*` System.Speech voice | stays silent, logs how to install |
+
+macOS voices install under System Settings › Accessibility › Spoken Content ›
+System Voice › Manage Voices. These paths only matter when edge-tts is
+unreachable — with internet, Edge TTS covers every language.
+
+### 3. Vocabulary hints in both scripts
+
+```env
+WHISPER_PROMPT=Welcome to Chikku Robotics. … What is the S-Robot, WatchGuard6S …
+WHISPER_PROMPT_TA=வணக்கம். சிக்கு ரோபோட்டிக்ஸ் … S-Robot, WatchGuard6S …
+```
+
+The prompt *biases* recognition toward the words it contains. Under
+`WHISPER_LANG=auto` there is no opportunity to choose one per language — detection
+happens in the same pass that consumes the prompt — so the lists are concatenated
+and bias both languages at once.
+
+Whisper caps the prompt at ~224 tokens and truncates from the **front**, so the
+names that matter most go last. Tamil script costs roughly 3x the tokens of
+English, so keep each list short. Brand names stay in Latin script because that is
+how they are pronounced aloud.
+
+### The greeting
+
+The welcome message is spoken before any visitor has said anything, so its
+language cannot be detected. If you translate `WELCOME_TEXT`, set
+`WELCOME_LANGUAGE` to match or the English voice will read it.
+
+### Filler speech
+
+The short lines that cover silent stages ("one moment…") are per language.
+Tamil defaults ship in `src/tts-engine.js`; override with `FILLER_TA_THINKING`
+etc. A language with neither defaults nor overrides gets **no** filler rather than
+English ones — silence is the lesser wrong.
+
+English is warmed at startup; another language is warmed after the first turn that
+uses it, because synthesis in the main process is single-slot and warming mid-turn
+would fight the answer for the child process.
+
+### The backend half
+
+The kiosk only detects the language and asks for a matching voice. Translation and
+the answer language live in `saigonbot` — see its README's *Multilingual* section.
+`MULTILINGUAL_ENABLED=false` there makes every turn English regardless of what
+this app sends.
+
+### Verifying it works
+
+```bash
+# 1. Generate Tamil speech and transcribe it back
+edge-tts --voice ta-IN-PallaviNeural \
+  --text "சிக்கு ரோபோட்டிக்ஸ் நிறுவனத்தின் தயாரிப்புகள் என்ன?" \
+  --write-media /tmp/ta.mp3
+ffmpeg -y -i /tmp/ta.mp3 -ar 16000 -ac 1 -c:a pcm_s16le /tmp/ta.wav
+
+node -e "
+const fs=require('fs'); require('dotenv').config();
+const W=require('./src/whisper-stt.js');
+new W().transcribe(fs.readFileSync('/tmp/ta.wav')).then(r=>console.log(r));
+"
+# expect: { text: 'சிக்கு ரோபோட்டிக்ஸ் …', language: 'ta' }
+```
+
+If `language` comes back `en` with Latin text, the model is an `.en` variant or
+`WHISPER_LANG` is pinned.
 
 ---
 
@@ -306,6 +451,35 @@ Microphone
 ```bash
 npm run setup    # re-download and compile the model
 ```
+
+### Tamil speech comes back as English words
+The model is an English-only variant, or the language is pinned. Both fail
+silently — Whisper emits plausible English rather than an error.
+```bash
+grep -E 'WHISPER_MODEL|WHISPER_LANG' .env
+# want: WHISPER_MODEL=small   (no .en suffix)
+#       WHISPER_LANG=auto
+npm run setup    # download the multilingual weights after changing the model
+```
+The app logs an error at startup when these two contradict each other; check the
+log file (see Quick Reference) for `is English-only but WHISPER_LANG=`.
+
+### Tamil text is read aloud in a mangled English accent
+No Tamil voice was selected. An Edge voice speaks exactly one language.
+```bash
+grep TTS_VOICE_TA .env               # want: ta-IN-PallaviNeural
+edge-tts --list-voices | grep ^ta-IN  # confirm the voice exists
+```
+
+### Reply is in Tamil but no filler speech plays
+Expected on the first Tamil turn — that language's clips are warmed after the turn
+ends, not during it. From the second turn on they play. A language with no filler
+phrases configured stays silent by design rather than speaking English ones.
+
+### Answer comes back in English even though Tamil was recognised
+The kiosk side is working (check the log for `STT result [ta]`); the backend is
+not answering in Tamil. Check `MULTILINGUAL_ENABLED=true` in **saigonbot's**
+`.env`, and that `GET /stats` lists `ta` under `supported_languages`.
 
 ### edge-tts not found (TTS silent)
 ```bash
@@ -402,5 +576,6 @@ Output goes to the `dist/` folder.
 | Build macOS app | `npm run build:mac` | — |
 | Build Linux app | `npm run build:linux` | — |
 | Log file location | `~/Library/Logs/Chikku/` | `%APPDATA%\Chikku\logs\` |
+| List Tamil TTS voices | `edge-tts --list-voices \| grep ^ta-IN` | same |
 
 tewt

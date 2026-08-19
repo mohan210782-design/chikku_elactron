@@ -19,6 +19,9 @@ const BRANDING = {
   venueName:     process.env.VENUE_NAME     || '',
   welcomeText:   process.env.WELCOME_TEXT   || '',
   backendName:   process.env.BACKEND_NAME   || 'the assistant server',
+  // Language WELCOME_TEXT is written in, so the greeting gets the right voice.
+  // A site that translates WELCOME_TEXT must set this to match.
+  welcomeLanguage: (process.env.WELCOME_LANGUAGE || 'en').trim().toLowerCase(),
 };
 
 /**
@@ -106,9 +109,9 @@ function createWindow() {
 // Returns the synthesised clip as base64; the renderer plays it with an
 // HTML5 Audio element (see renderer.js playClip) so playback works the same on
 // macOS, Linux and Windows without bundling afplay/mpg123/aplay.
-ipcMain.handle('tts:speak', async (_event, text) => {
+ipcMain.handle('tts:speak', async (_event, { text, language } = {}) => {
   try {
-    const clip = await ttsEngine.synthesize(text);
+    const clip = await ttsEngine.synthesize(text, language);
     return { success: true, clip };
   } catch (err) {
     logger.error('TTS error:', err.message);
@@ -119,9 +122,11 @@ ipcMain.handle('tts:speak', async (_event, text) => {
 // Warms the filler cache on first call, then returns it. The renderer calls
 // this once the welcome message has finished speaking, so warming never
 // competes with real speech for the TTS child process.
-ipcMain.handle('tts:fillers', async () => {
+// Warmed per language: the renderer asks for the one it is about to speak in,
+// so a second language costs nothing until a visitor actually uses it.
+ipcMain.handle('tts:fillers', async (_event, language) => {
   try {
-    const fillers = await ttsEngine.warmFillers();
+    const fillers = await ttsEngine.warmFillers(language);
     return { success: true, fillers };
   } catch (err) {
     logger.warn('Filler warm failed:', err.message);
@@ -136,9 +141,9 @@ ipcMain.handle('tts:stop', () => {
 
 // Queued variant — used for sentence-by-sentence streaming speech, where a new
 // sentence must not cancel the one still rendering.
-ipcMain.handle('tts:speak-queued', async (_event, text) => {
+ipcMain.handle('tts:speak-queued', async (_event, { text, language } = {}) => {
   try {
-    const clip = await ttsEngine.synthesizeQueued(text);
+    const clip = await ttsEngine.synthesizeQueued(text, language);
     return { success: true, clip };
   } catch (err) {
     logger.error('Queued TTS error:', err.message);
@@ -166,9 +171,9 @@ ipcMain.handle('tts:set-volume', (_event, volume) => {
 ipcMain.handle('stt:transcribe', async (_event, audioArray) => {
   try {
     const wavBuffer = Buffer.from(audioArray);
-    const text = await whisperSTT.transcribe(wavBuffer);
-    logger.info(`STT result: "${text}"`);
-    return { success: true, text };
+    const { text, language } = await whisperSTT.transcribe(wavBuffer);
+    logger.info(`STT result [${language}]: "${text}"`);
+    return { success: true, text, language };
   } catch (err) {
     logger.error('STT error:', err.message);
     return { success: false, error: err.message };
@@ -195,9 +200,9 @@ ipcMain.handle('api:new-conversation', async () => {
   }
 });
 
-ipcMain.handle('api:send-message', async (_event, { query, conversationId }) => {
+ipcMain.handle('api:send-message', async (_event, { query, conversationId, language }) => {
   try {
-    const result = await apiClient.sendMessageWithRetry(query, conversationId);
+    const result = await apiClient.sendMessageWithRetry(query, conversationId, language);
     return { success: true, result };
   } catch (err) {
     logger.error('API send-message error:', err.message);
@@ -212,14 +217,14 @@ ipcMain.handle('api:send-message', async (_event, { query, conversationId }) => 
 // arrives, resolving only when the stream ends.
 let activeStream = null;
 
-ipcMain.handle('api:send-message-stream', async (event, { query, conversationId }) => {
+ipcMain.handle('api:send-message-stream', async (event, { query, conversationId, language }) => {
   activeStream?.abort();                 // only one stream at a time
   const controller = new AbortController();
   activeStream = controller;
   const wc = event.sender;
 
   try {
-    await apiClient.streamMessage(query, conversationId, (ev) => {
+    await apiClient.streamMessage(query, conversationId, language, (ev) => {
       if (!wc.isDestroyed()) wc.send('chat:event', ev);
     }, controller.signal);
     return { success: true };
@@ -277,9 +282,10 @@ ipcMain.handle('app:log', (_event, level, message) => {
 
 // Deployment wording lives in .env, which only the main process reads.
 ipcMain.handle('app:branding', () => ({
-  assistantName: BRANDING.assistantName,
-  welcomeText:   welcomeText(),
-  backendName:   BRANDING.backendName,
+  assistantName:   BRANDING.assistantName,
+  welcomeText:     welcomeText(),
+  backendName:     BRANDING.backendName,
+  welcomeLanguage: BRANDING.welcomeLanguage,
 }));
 
 // ─── App lifecycle ────────────────────────────────────────────────────────────

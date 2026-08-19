@@ -18,6 +18,10 @@ const state = {
   isError: false,
   whisperReady: false,
   offlineMode: false,
+  // Language of the current turn: what Whisper detected, or what the backend
+  // resolved for a typed query. Drives the API request and the TTS voice, and
+  // persists between turns so fillers and the mic stay on the last language used.
+  language: 'en',
   // audio capture
   audioContext: null,
   mediaStream: null,
@@ -37,10 +41,11 @@ const runtime = {
   ttsAudio: null,          // currently playing HTMLAudioElement, if any
   ttsFinish: null,         // resolver for the in-flight playClip promise
   // Filler speech played over the silent stages of a turn
-  fillerClips: null,       // { STAGE: [clip, …] } once warmed by main
+  fillerClips: {},         // { lang: { STAGE: [clip, …] } } once warmed by main
+  fillerWarming: {},       // languages whose warm request is in flight
   fillerAudio: null,       // filler HTMLAudioElement, kept apart from ttsAudio
   fillerTimer: 0,          // grace-delay timer before a filler is allowed to speak
-  fillerLastIdx: {},       // last phrase index played per stage, to avoid repeats
+  fillerLastIdx: {},       // last phrase index played per lang+stage, avoids repeats
   fillerIdleTimer: 0,      // hysteresis before the avatar drops back to THINKING
 };
 
@@ -112,13 +117,18 @@ const ui = {
 // fallbacks name no vertical — this build ships to hotels, offices and malls.
 let WELCOME_TEXT = "Hello! I'm Chikku, your virtual assistant. How can I help you today?";
 let BACKEND_NAME = 'the assistant server';
+// Language WELCOME_TEXT is written in — a site that sets a Tamil WELCOME_TEXT
+// must set WELCOME_LANGUAGE=ta too, or the greeting is read by the English voice.
+let WELCOME_LANGUAGE = 'en';
 
 async function loadBranding() {
   try {
     const b = await window.chikku.branding();
     if (b?.welcomeText) WELCOME_TEXT = b.welcomeText;
     if (b?.backendName) BACKEND_NAME = b.backendName;
+    if (b?.welcomeLanguage) WELCOME_LANGUAGE = b.welcomeLanguage;
   } catch { /* keep the neutral defaults */ }
+  state.language = WELCOME_LANGUAGE;
 }
 
 // ─── Page navigation ──────────────────────────────────────────────────────────
@@ -370,12 +380,14 @@ async function runLoading() {
   // Same rule as a normal reply: the greeting bubble appears with the voice.
   let greeted = false;
   const showGreeting = () => { if (!greeted) { greeted = true; appendBotMessage(WELCOME_TEXT); } };
-  await speak(WELCOME_TEXT, showGreeting);
+  // WELCOME_TEXT comes from .env and no visitor has spoken yet, so the greeting
+  // is pinned to the app's own language rather than the last one used.
+  await speak(WELCOME_TEXT, showGreeting, WELCOME_LANGUAGE);
   showGreeting();   // TTS muted or unavailable — still show the greeting
 
   // Warm filler clips only now: synthesis is single-slot in main, so warming
   // earlier would fight the welcome message for the TTS child process.
-  loadFillers();
+  loadFillers(WELCOME_LANGUAGE);
 }
 
 function setLoadingStatus(msg) {
@@ -547,8 +559,12 @@ async function transcribeAndSend(wavUint8) {
     return;
   }
 
+  // Whisper detected the language of this utterance; the rest of the turn — the
+  // backend request, the reply, the voice — has to follow it.
+  if (sttRes.language) state.language = sttRes.language;
+
   showLiveQuery(sttRes.text);
-  await handleQuery(sttRes.text, { alreadyProcessing: true });
+  await handleQuery(sttRes.text, { alreadyProcessing: true, language: sttRes.language });
 }
 
 /**
@@ -558,7 +574,7 @@ async function transcribeAndSend(wavUint8) {
  * instead of after the whole reply plus its synthesis. Falls back to the
  * blocking /chat/text path if streaming fails before delivering anything.
  */
-async function handleQuery(query, { alreadyProcessing = false } = {}) {
+async function handleQuery(query, { alreadyProcessing = false, language = null } = {}) {
   if (!alreadyProcessing) {
     state.isProcessing = true;
     syncAvatarState();
@@ -569,10 +585,16 @@ async function handleQuery(query, { alreadyProcessing = false } = {}) {
   setStatus('thinking', '⏳ Getting response…');
   const thinkingEl = appendThinking();
 
+  // null for a typed query: the backend infers the language from the script and
+  // reports it back, which is more reliable than guessing here.
   const streamed = STREAMING_ENABLED
-    ? await runStreamingTurn(query, thinkingEl)
+    ? await runStreamingTurn(query, thinkingEl, language)
     : false;
-  if (!streamed) await runBlockingTurn(query, thinkingEl);
+  if (!streamed) await runBlockingTurn(query, thinkingEl, language);
+
+  // Warm this language's fillers now the turn is over — synthesis in main is
+  // single-slot, so doing it mid-turn would fight the answer for the process.
+  void loadFillers(state.language);
 
   state.isProcessing = false;
   state.isSpeaking = false;
@@ -586,9 +608,9 @@ async function handleQuery(query, { alreadyProcessing = false } = {}) {
 }
 
 /** Original non-streaming turn. Kept as the fallback path. */
-async function runBlockingTurn(query, thinkingEl) {
-  startFiller('THINKING');
-  const apiRes = await window.chikku.api.sendMessage(query, state.conversationId);
+async function runBlockingTurn(query, thinkingEl, language = null) {
+  startFiller('THINKING', language || state.language);
+  const apiRes = await window.chikku.api.sendMessage(query, state.conversationId, language);
   stopFiller();
 
   hideLiveQuery();
@@ -606,6 +628,9 @@ async function runBlockingTurn(query, thinkingEl) {
   } else {
     const { response, items } = apiRes.result;
     reply = response;
+    // The backend is the authority on what language it answered in — it may have
+    // resolved one for a typed query, or fallen back if translation failed.
+    if (apiRes.result.language) state.language = apiRes.result.language;
     renderReply = () => appendBotMessage(response, items);
     updateConnectionStatus(true);
     state.messageCount++;
@@ -622,7 +647,9 @@ async function runBlockingTurn(query, thinkingEl) {
     renderReply();
   };
 
-  await speak(reply, showReply);
+  // The error string above is English UI chrome; a real reply speaks its own
+  // language. `isError` distinguishes them without re-inspecting the text.
+  await speak(reply, showReply, apiRes.success ? state.language : 'en');
   showReply();
 }
 
@@ -704,7 +731,7 @@ function dispatchSpeech(s, text) {
   // ahead of sentences that are only revealed when their audio starts, which
   // reorders the text and destroys the block structure.
   const promise = text.trim()
-    ? window.chikku.tts.speakQueued(text.trim()).catch(() => null)
+    ? window.chikku.tts.speakQueued(text.trim(), s.language).catch(() => null)
     : Promise.resolve(null);   // no audio; the pump reveals it in order
 
   s.clips.push({ text, promise });
@@ -742,9 +769,13 @@ function abortStreamingTurn() {
  * Run one turn over /chat/stream.
  * @returns {Promise<boolean>} false if nothing was delivered — caller falls back
  */
-async function runStreamingTurn(query, thinkingEl) {
+async function runStreamingTurn(query, thinkingEl, language = null) {
   const s = {
     thinkingEl,
+    // Voice for every sentence of this reply. Starts from what the client knows
+    // and is replaced by the backend's `language` event, which always arrives
+    // before the first token.
+    language: language || state.language,
     pending: '',      // received but not yet dispatched for speech
     revealed: '',     // already shown in the bubble
     full: '',         // everything received
@@ -759,7 +790,11 @@ async function runStreamingTurn(query, thinkingEl) {
 
   s.onEvent = (ev) => {
     if (s.aborted) return;
-    if (ev.type === 'items') {
+    if (ev.type === 'language') {
+      // Arrives before any token precisely so the voice is settled before the
+      // first sentence is queued for synthesis.
+      if (ev.language) { s.language = ev.language; state.language = ev.language; }
+    } else if (ev.type === 'items') {
       s.items = ev.items || null;
     } else if (ev.type === 'token') {
       s.gotText = true;
@@ -778,10 +813,10 @@ async function runStreamingTurn(query, thinkingEl) {
     // 'text' snapshots are ignored; 'done' is handled after the stream resolves.
   };
 
-  startFiller('THINKING');   // covers the wait before the first sentence lands
+  startFiller('THINKING', s.language);   // covers the wait before the first sentence
   let res;
   try {
-    res = await window.chikku.api.sendMessageStream(query, state.conversationId);
+    res = await window.chikku.api.sendMessageStream(query, state.conversationId, language);
   } catch (err) {
     res = { success: false, error: err.message };
   }
@@ -1032,29 +1067,41 @@ const FILLER_GRACE_MS   = 700;   // a stage must outlast this before we speak
 const FILLER_FADE_MS    = 80;    // fade on cut — kills the click, not the pace
 const FILLER_IDLE_HOLD  = 500;   // hysteresis before the avatar leaves SPEAKING
 
-/** Pull the filler cache from main. Called once the welcome speech is done. */
-async function loadFillers() {
+/**
+ * Warm the filler cache for one language. Called for English once the welcome
+ * speech is done, and for another language after the first turn that used it.
+ *
+ * Never awaited by a turn: synthesis in main is single-slot, so warming has to
+ * happen between turns, and a turn that arrives before its language is warm
+ * simply runs without filler.
+ */
+async function loadFillers(lang = 'en') {
+  if (runtime.fillerClips[lang] || runtime.fillerWarming[lang]) return;
+  runtime.fillerWarming[lang] = true;
   try {
-    const res = await window.chikku.tts.fillers();
+    const res = await window.chikku.tts.fillers(lang);
     if (res?.success && res.fillers) {
-      runtime.fillerClips = res.fillers;
+      runtime.fillerClips[lang] = res.fillers;
       const n = Object.values(res.fillers).reduce((sum, a) => sum + a.length, 0);
-      log('info', `Filler clips ready: ${n}`);
+      log('info', `Filler clips ready for ${lang}: ${n}`);
     }
   } catch (err) {
-    log('warn', `Filler warm failed: ${err.message}`);   // cosmetic — ignore
+    log('warn', `Filler warm failed for ${lang}: ${err.message}`);   // cosmetic
+  } finally {
+    runtime.fillerWarming[lang] = false;
   }
 }
 
 /** Pick a clip for a stage, avoiding an immediate repeat of the same phrase. */
-function pickFiller(stage) {
-  const clips = runtime.fillerClips?.[stage];
+function pickFiller(stage, lang) {
+  const clips = runtime.fillerClips[lang]?.[stage];
   if (!clips?.length) return null;
   if (clips.length === 1) return clips[0];
-  const last = runtime.fillerLastIdx[stage] ?? -1;
+  const key = `${lang}:${stage}`;
+  const last = runtime.fillerLastIdx[key] ?? -1;
   let idx = Math.floor(Math.random() * clips.length);
   if (idx === last) idx = (idx + 1) % clips.length;
-  runtime.fillerLastIdx[stage] = idx;
+  runtime.fillerLastIdx[key] = idx;
   return clips[idx];
 }
 
@@ -1062,17 +1109,22 @@ function pickFiller(stage) {
  * Arm a filler for `stage`. Nothing is spoken unless the stage is still running
  * FILLER_GRACE_MS later, so quick turns stay silent.
  */
-function startFiller(stage) {
+function startFiller(stage, lang = state.language) {
   stopFiller();
   if (!state.ttsEnabled || runtime.volume === 0) return;   // muted — stay quiet
-  if (!runtime.fillerClips) return;                        // not warmed yet
+  // Speaking a filler in the wrong language is worse than the silence it covers,
+  // so an unwarmed language gets no filler rather than an English one.
+  if (!runtime.fillerClips[lang]) {
+    void loadFillers(lang);
+    return;
+  }
   // Guard on the answer's audio, not state.isSpeaking: that flag stays true
   // through the hysteresis hold and would suppress the next stage's filler.
   if (runtime.ttsAudio) return;
 
   runtime.fillerTimer = setTimeout(() => {
     runtime.fillerTimer = 0;
-    const clip = pickFiller(stage);
+    const clip = pickFiller(stage, lang);
     if (!clip || runtime.ttsAudio) return;
 
     const audio = new Audio(`data:${clip.mime};base64,${clip.data}`);
@@ -1136,8 +1188,12 @@ function releaseFillerAvatar() {
   }, FILLER_IDLE_HOLD);
 }
 
-/** Speak text and hold the SPEAKING avatar state until playback finishes. */
-async function speak(text, onStart) {
+/**
+ * Speak text and hold the SPEAKING avatar state until playback finishes.
+ * @param {string} [lang] language of `text`. One voice speaks one language, so
+ *   this is not cosmetic — the wrong voice mispronounces rather than fails.
+ */
+async function speak(text, onStart, lang = state.language) {
   if (!state.ttsEnabled || !text) return;
 
   // Synthesis (edge-tts hits the network) runs before a single sample exists.
@@ -1147,8 +1203,8 @@ async function speak(text, onStart) {
   syncAvatarState();
 
   try {
-    startFiller('SYNTHESIZING');
-    const res = await window.chikku.tts.speak(text);
+    startFiller('SYNTHESIZING', lang);
+    const res = await window.chikku.tts.speak(text, lang);
     stopFiller();   // must never overlap the answer
     if (res?.success && res.clip) await playClip(res.clip, onStart);
     else if (res?.error) log('warn', `TTS error: ${res.error}`);
@@ -1218,6 +1274,8 @@ ui.btnNewChat?.addEventListener('click', async () => {
     await window.chikku.session.save(state.conversationId, 0);
     ui.chatDisplay.innerHTML = '';
     appendBotMessage(WELCOME_TEXT);
+    // A fresh conversation drops the previous visitor's language too.
+    state.language = WELCOME_LANGUAGE;
     setStatus('success', '✓ New conversation started');
   } else {
     setStatus('', 'Could not create new conversation');

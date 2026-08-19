@@ -6,7 +6,21 @@ const os      = require('os');
 const { execFile } = require('child_process');
 const logger  = require('./logger');
 
-const MODEL_NAME = process.env.WHISPER_MODEL || 'base.en';
+// Model default is multilingual on purpose. The `.en` variants are trained on an
+// English-only subset and physically cannot decode another language — no flag or
+// prompt recovers that, only a different model file. Sites that are certain they
+// are English-only can set WHISPER_MODEL=small.en for a small accuracy win.
+const MODEL_NAME = process.env.WHISPER_MODEL || 'small';
+
+// Language passed to whisper.cpp. 'auto' detects per utterance, which is what a
+// bilingual kiosk needs — pinning 'en' makes Tamil audio decode as English
+// nonsense rather than failing visibly. Set a fixed code (e.g. 'ta') only for a
+// deployment that is monolingual in that language.
+const LANGUAGE = (process.env.WHISPER_LANG || 'auto').trim().toLowerCase();
+
+// English-only weights with a non-English language request is the one
+// combination that fails silently, so name it at startup instead.
+const MODEL_IS_ENGLISH_ONLY = /\.en$/.test(MODEL_NAME);
 
 // Map model name → ggml filename (same as nodejs-whisper's MODEL_OBJECT)
 const MODEL_FILES = {
@@ -32,7 +46,37 @@ const DEFAULT_WHISPER_PROMPT =
   'What are the timings, opening hours, location, directions, contact. ' +
   'Booking availability price information help.';
 
-const WHISPER_PROMPT = process.env.WHISPER_PROMPT || DEFAULT_WHISPER_PROMPT;
+// Whisper takes a single initial prompt, and language detection happens in the
+// same pass that uses it — so with WHISPER_LANG=auto there is no opportunity to
+// pick a per-language prompt first. Instead the site's vocabulary lists are
+// concatenated, which biases recognition toward the proper nouns in every
+// language the kiosk serves. Whisper truncates the prompt from the FRONT at
+// ~224 tokens, so the extra lists go last where they survive; keep each short.
+//
+// WHISPER_PROMPT_TA holds the same proper nouns written in Tamil script.
+const EXTRA_PROMPT_VARS = ['WHISPER_PROMPT_TA', 'WHISPER_PROMPT_HI', 'WHISPER_PROMPT_TE',
+                           'WHISPER_PROMPT_KN', 'WHISPER_PROMPT_ML'];
+
+function buildPrompt() {
+  const base = process.env.WHISPER_PROMPT || DEFAULT_WHISPER_PROMPT;
+  // A pinned single language only wants its own vocabulary.
+  if (LANGUAGE !== 'auto' && LANGUAGE !== 'en') {
+    const own = process.env[`WHISPER_PROMPT_${LANGUAGE.toUpperCase()}`];
+    return own ? own.trim() : base;
+  }
+  if (LANGUAGE !== 'auto') return base;
+
+  const extras = EXTRA_PROMPT_VARS
+    .map((name) => (process.env[name] || '').trim())
+    .filter(Boolean);
+  return [base, ...extras].join(' ');
+}
+
+const WHISPER_PROMPT = buildPrompt();
+
+// whisper.cpp reports what it picked as:
+//   whisper_full_with_state: auto-detected language: ta (p = 0.98…)
+const DETECTED_LANG_RE = /auto-detected language:\s*([a-z]{2,3})/i;
 
 // In a packaged build node_modules lives inside app.asar, where an executable
 // cannot be spawned. electron-builder's asarUnpack mirrors it to
@@ -66,7 +110,15 @@ class WhisperSTT {
     this.modelName = MODEL_NAME;
     this.ready = false;
     logger.info(`WhisperSTT: model=${this.modelName}`);
+    logger.info(`WhisperSTT: language=${LANGUAGE}`);
     logger.info(`WhisperSTT: binary=${WHISPER_BIN}`);
+    if (MODEL_IS_ENGLISH_ONLY && LANGUAGE !== 'en') {
+      logger.error(
+        `WhisperSTT: WHISPER_MODEL=${MODEL_NAME} is English-only but WHISPER_LANG=${LANGUAGE}. ` +
+        'The .en weights cannot decode any other language — non-English speech will come back ' +
+        'as English nonsense, not as an error. Use a multilingual model (small, medium) instead.'
+      );
+    }
     if (!fs.existsSync(WHISPER_BIN)) {
       logger.error(
         `WhisperSTT: binary missing at ${WHISPER_BIN} — run "npm install" on this ` +
@@ -98,8 +150,12 @@ class WhisperSTT {
   /**
    * Transcribe a WAV Buffer by calling whisper-cli directly.
    * This allows passing --prompt for better domain-specific accuracy.
+   *
+   * The detected language is part of the result, not a detail: the backend needs
+   * it to answer in the same language, and the TTS voice is chosen from it.
+   *
    * @param {Buffer} wavBuffer  16kHz mono PCM WAV bytes
-   * @returns {Promise<string>} transcribed text
+   * @returns {Promise<{text: string, language: string}>}
    */
   async transcribe(wavBuffer) {
     const tmpWav = path.join(os.tmpdir(), `chikku_${Date.now()}.wav`);
@@ -108,12 +164,12 @@ class WhisperSTT {
     try {
       fs.writeFileSync(tmpWav, wavBuffer);
 
-      await this._runWhisper(tmpWav);
+      const { language } = await this._runWhisper(tmpWav);
 
-      if (!fs.existsSync(tmpTxt)) return '';
+      if (!fs.existsSync(tmpTxt)) return { text: '', language };
       const text = fs.readFileSync(tmpTxt, 'utf-8').trim();
-      logger.info(`Whisper transcribed: "${text}"`);
-      return text;
+      logger.info(`Whisper transcribed [${language}]: "${text}"`);
+      return { text, language };
     } finally {
       for (const f of [tmpWav, tmpTxt]) {
         try { fs.unlinkSync(f); } catch { /* ignore */ }
@@ -128,14 +184,14 @@ class WhisperSTT {
     const args = [
       '-m', modelPath,
       '-f', wavPath,
-      '-l', 'en',
+      '-l', LANGUAGE,
       '--prompt', WHISPER_PROMPT,
       '-otxt',
       '--no-timestamps',
       '-ng',           // disable GPU — avoids Metal timeout on AMD Radeon
     ];
 
-    logger.info(`Whisper: ${WHISPER_BIN} -m ${modelFile}`);
+    logger.info(`Whisper: ${WHISPER_BIN} -m ${modelFile} -l ${LANGUAGE}`);
 
     return new Promise((resolve, reject) => {
       execFile(WHISPER_BIN, args, { cwd: WHISPER_DIR }, (err, stdout, stderr) => {
@@ -143,7 +199,14 @@ class WhisperSTT {
           logger.error(`Whisper error: ${err.message}`);
           return reject(err);
         }
-        resolve();
+        // With a pinned language whisper.cpp prints no detection line, so the
+        // requested language IS the answer. Under 'auto' it prints one; if that
+        // line is missing (older build, silent clip) fall back to English rather
+        // than reporting a language nothing was decoded in.
+        const detected = LANGUAGE === 'auto'
+          ? (DETECTED_LANG_RE.exec(stderr || '')?.[1] || 'en').toLowerCase()
+          : LANGUAGE;
+        resolve({ language: detected });
       });
     });
   }

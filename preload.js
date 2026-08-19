@@ -4,13 +4,16 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('chikku', {
   // Text-to-speech
+  // `language` selects the voice: one neural voice speaks one language, so
+  // Tamil text sent to the English voice comes out as mispronounced phonemes.
   tts: {
-    speak:      (text)    => ipcRenderer.invoke('tts:speak', text),
+    speak:      (text, language) => ipcRenderer.invoke('tts:speak', { text, language }),
     stop:       ()        => ipcRenderer.invoke('tts:stop'),
-    // Pre-synthesised filler clips, keyed by stage. Warms on first call.
-    fillers:    ()        => ipcRenderer.invoke('tts:fillers'),
+    // Pre-synthesised filler clips for one language, keyed by stage.
+    // Warms that language on first call.
+    fillers:    (language) => ipcRenderer.invoke('tts:fillers', language),
     // Queued synthesis — does not cancel work already in flight.
-    speakQueued: (text)   => ipcRenderer.invoke('tts:speak-queued', text),
+    speakQueued: (text, language) => ipcRenderer.invoke('tts:speak-queued', { text, language }),
     cancelAll:  ()        => ipcRenderer.invoke('tts:cancel-all'),
     setEnabled: (enabled) => ipcRenderer.invoke('tts:set-enabled', enabled),
     // volume: 0.0 – 1.0
@@ -20,6 +23,8 @@ contextBridge.exposeInMainWorld('chikku', {
   // Speech-to-text
   stt: {
     // audioArray: Uint8Array (WAV file bytes)
+    // Resolves { success, text, language } — `language` is what Whisper detected
+    // and drives both the backend request and the reply's voice.
     transcribe: (audioArray) => ipcRenderer.invoke('stt:transcribe', audioArray),
   },
 
@@ -27,11 +32,11 @@ contextBridge.exposeInMainWorld('chikku', {
   api: {
     healthCheck: () => ipcRenderer.invoke('api:health'),
     newConversation: () => ipcRenderer.invoke('api:new-conversation'),
-    sendMessage: (query, conversationId) =>
-      ipcRenderer.invoke('api:send-message', { query, conversationId }),
+    sendMessage: (query, conversationId, language) =>
+      ipcRenderer.invoke('api:send-message', { query, conversationId, language }),
     // Resolves when the stream ends; events arrive on the 'chat:event' channel.
-    sendMessageStream: (query, conversationId) =>
-      ipcRenderer.invoke('api:send-message-stream', { query, conversationId }),
+    sendMessageStream: (query, conversationId, language) =>
+      ipcRenderer.invoke('api:send-message-stream', { query, conversationId, language }),
     cancelStream: () => ipcRenderer.invoke('api:cancel-stream'),
   },
 

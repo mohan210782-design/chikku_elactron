@@ -36,11 +36,18 @@ class APIClient {
     return id;
   }
 
-  async sendMessage(query, conversationId, topK = null, rerankK = null) {
+  /**
+   * @param {string} query
+   * @param {string|null} conversationId
+   * @param {string|null} [language] language the question was asked in, so the
+   *   backend translates for retrieval and answers back in the same one
+   */
+  async sendMessage(query, conversationId, language = null, topK = null, rerankK = null) {
     const start = Date.now();
     const res = await this.http.post('/chat/text', {
       query,
       conversation_id: conversationId,
+      language,
       top_k: topK,
       rerank_k: rerankK,
     });
@@ -51,9 +58,13 @@ class APIClient {
   /**
    * Consume POST /chat/stream (Server-Sent Events).
    *
-   * The backend emits, in order: one `items` event, then `token` events as the
-   * LLM produces them, periodic `text` snapshots, and finally `done`.
-   * `onEvent` is called once per parsed event.
+   * The backend emits, in order: one `language` event, one `items` event, then
+   * `token` events as the LLM produces them, periodic `text` snapshots, and
+   * finally `done`. `onEvent` is called once per parsed event.
+   *
+   * `language` arrives first and separately because the caller needs it before
+   * the first token: it selects the TTS voice, and the backend may have resolved
+   * a different language than the client guessed.
    *
    * Deliberately not wrapped in sendMessageWithRetry: a stream that fails
    * halfway has already delivered tokens, so replaying it would duplicate them.
@@ -61,14 +72,15 @@ class APIClient {
    *
    * @param {string} query
    * @param {string|null} conversationId
+   * @param {string|null} language
    * @param {(event: object) => void} onEvent
    * @param {AbortSignal} [signal]
    */
-  async streamMessage(query, conversationId, onEvent, signal) {
+  async streamMessage(query, conversationId, language, onEvent, signal) {
     const start = Date.now();
     const res = await this.http.post(
       '/chat/stream',
-      { query, conversation_id: conversationId, top_k: null, rerank_k: null },
+      { query, conversation_id: conversationId, language, top_k: null, rerank_k: null },
       {
         responseType: 'stream',
         headers: { Accept: 'text/event-stream' },
@@ -111,11 +123,11 @@ class APIClient {
     });
   }
 
-  async sendMessageWithRetry(query, conversationId) {
+  async sendMessageWithRetry(query, conversationId, language = null) {
     let lastErr;
     for (let i = 0; i < RETRY_ATTEMPTS; i++) {
       try {
-        const result = await this.sendMessage(query, conversationId);
+        const result = await this.sendMessage(query, conversationId, language);
         if (result) return result;
       } catch (err) {
         lastErr = err;

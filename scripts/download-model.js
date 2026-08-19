@@ -59,7 +59,9 @@ const path = require('path');
 // Load .env so WHISPER_MODEL is picked up from project config
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
-const MODEL = process.env.WHISPER_MODEL || 'small.en';
+// Must match src/whisper-stt.js: the multilingual weights, not the `.en` ones,
+// which cannot decode anything but English no matter how they are invoked.
+const MODEL = process.env.WHISPER_MODEL || 'small';
 
 // Create a 1-second silent WAV so nodewhisper has something to process
 function silentWav(sampleRate = 16000, seconds = 1) {
@@ -86,7 +88,9 @@ async function main() {
     await nodewhisper(tmpWav, {
       modelName: MODEL,
       autoDownloadModelName: MODEL,
-      whisperOptions: { outputInText: true, language: 'en' },
+      // 'auto' matches how the app runs. Pinning 'en' here would still download
+      // the same weights, but the warm-up would not exercise the real path.
+      whisperOptions: { outputInText: true, language: process.env.WHISPER_LANG || 'auto' },
     });
     console.log('\n✅ Model ready!');
   } catch {
