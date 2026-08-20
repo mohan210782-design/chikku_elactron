@@ -1301,10 +1301,13 @@ function startFiller(stage, lang = state.language) {
   if (!state.ttsEnabled || runtime.volume === 0) return;   // muted — stay quiet
   // Speaking a filler in the wrong language is worse than the silence it covers,
   // so an unwarmed language gets no filler rather than an English one.
-  if (!runtime.fillerClips[lang]) {
-    void loadFillers(lang);
-    return;
-  }
+  //
+  // Deliberately does NOT start a warm. Warming is six edge-tts subprocesses, and
+  // the moment this is reached is the moment Whisper is running — on the first
+  // Tamil turn that collision took a 4-second clip from ~5s to 22s of
+  // transcription. Warming happens between turns only: on startup, when a
+  // language is chosen on the picker, and at the end of each turn.
+  if (!runtime.fillerClips[lang]) return;
   // Guard on the answer's audio, not state.isSpeaking: that flag stays true
   // through the hysteresis hold and would suppress the next stage's filler.
   if (runtime.ttsAudio) return;
