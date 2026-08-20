@@ -46,34 +46,74 @@ const DEFAULT_WHISPER_PROMPT =
   'What are the timings, opening hours, location, directions, contact. ' +
   'Booking availability price information help.';
 
-// Whisper takes a single initial prompt, and language detection happens in the
-// same pass that uses it — so with WHISPER_LANG=auto there is no opportunity to
-// pick a per-language prompt first. Instead the site's vocabulary lists are
-// concatenated, which biases recognition toward the proper nouns in every
-// language the kiosk serves. Whisper truncates the prompt from the FRONT at
-// ~224 tokens, so the extra lists go last where they survive; keep each short.
+// Whisper takes one initial prompt, and it biases recognition toward the words in
+// it. Two things about that are easy to get wrong, and both were measured here:
 //
-// WHISPER_PROMPT_TA holds the same proper nouns written in Tamil script.
-const EXTRA_PROMPT_VARS = ['WHISPER_PROMPT_TA', 'WHISPER_PROMPT_HI', 'WHISPER_PROMPT_TE',
-                           'WHISPER_PROMPT_KN', 'WHISPER_PROMPT_ML'];
+// 1. A LONG prompt gets echoed as the transcription. A ~540-character prompt made
+//    a short utterance come back as the prompt itself, discarding what the visitor
+//    actually said. Prompts must be short.
+// 2. A prompt containing SENTENCES contributes those sentences. A prompt with the
+//    phrase "உங்கள் அலுவலகம் எங்கே?" made an unrelated question transcribe as
+//    exactly that. Prompts must be NOUNS, not phrasings.
+//
+// So the useful content is a short list of proper nouns. Those are also the words
+// speech recognition most needs help with — ordinary words it already knows.
+//
+// WHISPER_PROMPT_NAMES is included for EVERY language, because brand and product
+// names are said in their original form whatever language surrounds them: a Tamil
+// speaker still says "S-Robot", not a Tamil translation of it. Keeping the names
+// separate from the per-language vocabulary is what makes code-switched speech
+// ("S-Robot பற்றி சொல்லுங்கள்") work — with the names present, that transcribes
+// with "S-Robot" intact; without them it becomes "இஸ்ராப்பாட்".
+const NAMES_PROMPT = (process.env.WHISPER_PROMPT_NAMES || '').trim();
+
+// Per-language vocabulary, if a site wants any beyond the names. Optional, and
+// worth leaving unset unless it demonstrably helps — see caveat 2 above.
+const EXTRA_PROMPT_VARS = ['WHISPER_PROMPT_TA', 'WHISPER_PROMPT_HI', 'WHISPER_PROMPT_BN',
+                           'WHISPER_PROMPT_GU', 'WHISPER_PROMPT_ML', 'WHISPER_PROMPT_KN',
+                           'WHISPER_PROMPT_TE', 'WHISPER_PROMPT_PA'];
+
+// Whisper truncates the prompt from the FRONT at ~224 tokens. Warn well before
+// that: by the time it truncates, the echo problem has long since started.
+const PROMPT_WARN_CHARS = 260;
 
 function buildPrompt(lang) {
-  const base = process.env.WHISPER_PROMPT || DEFAULT_WHISPER_PROMPT;
+  const parts = [];
 
-  // A known language wants ONLY its own vocabulary. Mixing scripts costs
-  // accuracy in both, and the English list is long enough to dominate.
+  // Names first and always — the one thing worth biasing in every language.
+  if (NAMES_PROMPT) parts.push(NAMES_PROMPT);
+
   if (lang && lang !== 'auto') {
-    if (lang === 'en') return base;
-    const own = process.env[`WHISPER_PROMPT_${lang.toUpperCase()}`];
-    return own ? own.trim() : base;
+    if (lang === 'en') {
+      const en = (process.env.WHISPER_PROMPT || '').trim();
+      if (en) parts.push(en);
+    } else {
+      const own = (process.env[`WHISPER_PROMPT_${lang.toUpperCase()}`] || '').trim();
+      if (own) parts.push(own);
+    }
+  } else {
+    // 'auto' cannot choose: detection happens in the pass that consumes the
+    // prompt. Every configured language contributes, which is another reason to
+    // keep each list short — and a reason to prefer a chosen language.
+    const en = (process.env.WHISPER_PROMPT || '').trim();
+    if (en) parts.push(en);
+    for (const name of EXTRA_PROMPT_VARS) {
+      const v = (process.env[name] || '').trim();
+      if (v) parts.push(v);
+    }
   }
 
-  // Only 'auto' has to hedge: detection happens in the same pass that consumes
-  // the prompt, so there is no opportunity to choose one first.
-  const extras = EXTRA_PROMPT_VARS
-    .map((name) => (process.env[name] || '').trim())
-    .filter(Boolean);
-  return [base, ...extras].join(' ');
+  // Nothing configured at all: the built-in default is domain-neutral phrasing,
+  // which is only worth using when there is no name list to bias toward.
+  const prompt = parts.length ? parts.join(' ') : DEFAULT_WHISPER_PROMPT;
+
+  if (prompt.length > PROMPT_WARN_CHARS) {
+    logger.warn(
+      `Whisper prompt is ${prompt.length} chars for '${lang}'. Long prompts get ` +
+      'echoed back as the transcription — trim WHISPER_PROMPT* to proper nouns.'
+    );
+  }
+  return prompt;
 }
 
 // whisper.cpp reports what it picked as:
